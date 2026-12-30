@@ -32,6 +32,7 @@ class OAuthContractTest < Minitest::Test
 
     assert meta.authorization_response_iss_parameter_supported
     assert meta.token_endpoint.end_with?('/oauth/token')
+    assert meta.revocation_endpoint.end_with?('/oauth/revoke')
     oauth = helpers(client_id: 'contract-public').with_metadata(meta)
     request = oauth.new_authorization_request(redirect_uri: 'https://app.example/cb', scopes: TradersPost::Scope.defaults)
 
@@ -101,6 +102,34 @@ class OAuthContractTest < Minitest::Test
 
       assert_equal 'invalid_grant', error.code, token
       assert_equal 400, error.status, token
+    end
+  end
+
+  def test_revoking_a_refresh_token_ends_its_grant
+    oauth = helpers(client_id: 'contract-public')
+    token = oauth.refresh(refresh_token: 'contract-rot-ruby-revoke.0').refresh_token
+    # The second call is the one an app makes that got no answer to the first.
+    2.times { oauth.revoke(token) }
+
+    sent = mock('/__requests').select { |r| r['path'] == '/oauth/revoke' }.map { |r| r['body'] }
+    assert_equal ['token=contract-rot-ruby-revoke.1&client_id=contract-public'] * 2, sent
+    { 'a renewal after the revoke' => -> { oauth.refresh(refresh_token: token) },
+      'a token of another client' => -> { oauth.revoke('contract-other-client') } }.each do |name, call|
+      error = assert_raises(TradersPost::OAuthError, name) { call.call }
+
+      assert_equal 'invalid_grant', error.code, name
+      assert_equal 400, error.status, name
+    end
+  end
+
+  def test_a_confidential_app_revokes_with_its_secret
+    %i[client_secret_post client_secret_basic].each do |method|
+      helpers(client_id: 'contract-confidential', client_secret: 'contract-secret', client_auth: method).revoke('contract-refresh')
+      wrong = helpers(client_id: 'contract-confidential', client_secret: 'wrong', client_auth: method)
+      error = assert_raises(TradersPost::OAuthError, method.to_s) { wrong.revoke('contract-refresh') }
+
+      assert_equal 'invalid_client', error.code
+      assert_equal 401, error.status
     end
   end
 

@@ -25,7 +25,7 @@ SHARED_FRAMES = JSON.parse(File.read(File.expand_path('fixtures/real_frames.json
 REAL_FRAMES = SHARED_FRAMES.map { |entry| entry['frame'] }.freeze
 
 # A gateway on 127.0.0.1 whose behaviour is chosen by the ticket's prefix.
-# A TradersPost Paper connection account: it carries quotes only, so a session with only this account has no trading endpoint.
+# A TradersPost Paper connection account: it carries quotes and bars only, so a session with only this account has no trading endpoint.
 PAPER_ACCOUNT = { connection_account_id: 'paper-1', mode: 'paper', broker_slug: 'traderspost', platform_broker_slug: 'traderspost',
                   name: 'TradersPost Paper', channels: ['quotes'] }.freeze
 
@@ -187,7 +187,7 @@ class FakeGateway
       send_json(driver, state, type: 'goodbye', reason: 'going_away', reconnect_after_ms: 300)
       driver.close('restart', 4503)
     when /\Areal/
-      endpoint = message['channels'].include?('quotes') ? 'market' : 'trading'
+      endpoint = (message['channels'] & %w[quotes bars]).any? ? 'market' : 'trading'
       SHARED_FRAMES.select { |entry| entry['endpoint'] == endpoint }.each { |entry| state[:lock].synchronize { driver.text(JSON.generate(entry['frame'])) } }
     when /\Amany/ then 40.times { |i| send_json(driver, state, quote(i)) }
     else
@@ -228,7 +228,7 @@ end
 # Hands out a session for each call, with the ticket names given in order (the last repeats).
 class FakeClient
   Session = Struct.new(:subprotocol, :endpoints, :accounts)
-  Endpoints = Struct.new(:market, :trading)
+  Endpoints = Struct.new(:market, :trading, :events)
   Endpoint = Struct.new(:url, :ticket, :expires_at)
 
   attr_reader :opened
@@ -255,7 +255,8 @@ class FakeClient
     n = @mutex.synchronize { @opened += 1 }
     ticket = "#{@tickets[[n, @tickets.size].min - 1]}-#{n}"
     trading = @trading_endpoint ? Endpoint.new(@gateway.url('trading'), ticket, nil) : nil
-    Session.new('traderspost.v1', Endpoints.new(Endpoint.new(@gateway.url('market'), ticket, nil), trading), @trading_endpoint ? nil : [])
+    events = Endpoint.new(@gateway.url('events'), ticket, nil)
+    Session.new('traderspost.v1', Endpoints.new(Endpoint.new(@gateway.url('market'), ticket, nil), trading, events), @trading_endpoint ? nil : [])
   end
 end
 
@@ -356,6 +357,88 @@ class StreamTest < Minitest::Test
     unknown = events.last
     assert_equal 'future.thing', unknown.type
     assert_equal({ 'type' => 'future.thing', 'answer' => 42 }, unknown.raw.reject { |key, _| key == 'ts' })
+  end
+
+  def test_a_quote_carries_its_instrument_values_and_account_conversion_or_nil
+    full = { 'type' => 'quote', 'ts' => '2027-01-01T00:00:00Z', 'subscriptions' => ['sub_1'], 'source' => { 'source' => 'massive' }, 'data' => { 'symbol' => 'EUR/USD', 'asset_class' => 'forex', 'bid' => '1.0801', 'ask' => '1.0803', 'last' => '1.0802', 'mark' => nil, 'quoted_at' => nil, 'status' => 'realtime', 'source' => 'oanda', 'point_value' => '21', 'min_move' => '0.00001', 'base_min_move' => '0.5', 'account_conversion' => { 'position_value' => '1.11', 'gain' => '2.22', 'loss' => '3.33' } } }
+    none = { 'type' => 'quote', 'ts' => '2027-01-01T00:00:00Z', 'subscriptions' => ['sub_1'], 'source' => { 'source' => 'massive' }, 'data' => { 'symbol' => 'EUR/USD', 'asset_class' => 'forex', 'bid' => '1.0801', 'ask' => '1.0803', 'last' => '1.0802', 'mark' => nil, 'quoted_at' => nil, 'status' => 'realtime', 'source' => 'oanda', 'point_value' => nil, 'min_move' => nil, 'base_min_move' => nil, 'account_conversion' => nil } }
+
+    quote = Stream::Parser.parse(:market, JSON.generate(full))
+    assert_equal %w[21 0.00001 0.5], [quote.point_value, quote.min_move, quote.base_min_move]
+    assert_equal({ 'position_value' => '1.11', 'gain' => '2.22', 'loss' => '3.33' }, quote.account_conversion)
+    quote = Stream::Parser.parse(:market, JSON.generate(none))
+    assert_equal [nil, nil, nil, nil], [quote.point_value, quote.min_move, quote.base_min_move, quote.account_conversion]
+  end
+
+  def bar(close: '1.0802', closed: false, **data)
+    { type: 'bar', ts: '2026-01-02T15:04:06Z', subscriptions: ['sub_1'], source: { source: 'massive' },
+      data: { symbol: 'EUR/USD', timeframe: '1m', session: 'continuous', time: '2026-01-02T15:04:00Z', open: '1.0801', high: '1.0804', low: '1.0800',
+              close: close, volume: nil, closed: closed }.merge(data) }
+  end
+
+  def parsed_bar(**data) = Stream::Parser.parse(:market, JSON.generate(bar(**data)))
+
+  def test_a_bar_reads_like_the_rest_bar_with_its_series
+    event = parsed_bar
+    assert_instance_of Stream::Bar, event
+    assert_equal ['EUR/USD', '1m', 'continuous', false], [event.symbol, event.timeframe, event.session, event.closed]
+    assert_equal [['sub_1'], { 'source' => 'massive' }], [event.subscriptions, event.source]
+
+    rest = TradersPost::Bar.build_from_hash(event.raw['data'])
+    TradersPost::Bar.attribute_map.each_key { |name| assert rest.public_send(name) == event.public_send(name), name.to_s }
+    assert_equal Time.utc(2026, 1, 2, 15, 4), event.time
+    assert_equal '1.0800', event.low
+    assert_nil event.volume
+  end
+
+  def test_a_bar_keeps_a_timeframe_and_a_session_the_gem_does_not_know
+    event = parsed_bar(timeframe: '2h', session: 'overnight')
+    assert_equal %w[2h overnight], [event.timeframe, event.session]
+  end
+
+  def test_a_bar_message_without_a_whole_bar_is_unknown
+    [bar.merge(data: { symbol: 'AAPL' }), bar(time: 'soon'), bar(open: nil), bar(closed: nil), bar.merge(data: nil)].each do |frame|
+      event = Stream::Parser.parse(:market, JSON.generate(frame))
+      assert_instance_of Stream::Unknown, event, frame.inspect
+      assert_equal 'bar', event.type
+    end
+  end
+
+  def test_bars_are_subscribed_to_with_their_timeframe_and_session_again_after_a_reconnect
+    stream, = build(%w[bye ok], market: { channels: %w[bars], symbols: %w[AAPL], timeframe: TradersPost::BarTimeframe::N5M, session: 'extended', accounts: ['A1'] })
+    collect(stream) { |_, all| :done if all.grep(Stream::Subscribed).size == 2 }
+
+    command = { 'op' => 'subscribe', 'id' => 'm1', 'channels' => ['bars'], 'symbols' => ['AAPL'], 'accounts' => ['a1'], 'timeframe' => '5m', 'session' => 'extended' }
+    assert_equal [command, command], @gateway.received('subscribe').map(&:value)
+  end
+
+  def test_bars_may_share_a_subscription_with_quotes_which_alone_sends_no_timeframe
+    stream, = build(%w[ok], market: { channels: %i[quotes bars], symbols: %w[AAPL], timeframe: '1d' })
+    stream.subscribe(:market, symbols: %w[MSFT], timeframe: '1d', session: 'regular')
+    collect(stream) { |_, all| :done if all.grep(Stream::Subscribed).size == 2 }
+
+    both, quotes = @gateway.received('subscribe').map(&:value)
+    assert_equal [%w[quotes bars], '1d'], both.values_at('channels', 'timeframe')
+    refute both.key?('session')
+    assert_equal({ 'op' => 'subscribe', 'id' => 'm2', 'channels' => ['quotes'], 'symbols' => ['MSFT'] }, quotes)
+  end
+
+  def test_bars_without_symbols_or_a_timeframe_are_refused
+    { { channels: %w[bars], timeframe: '5m' } => 'market: needs symbols:', { channels: %w[bars], symbols: %w[AAPL] } => 'market: needs timeframe: for bars' }.each do |market, message|
+      error = assert_raises(TradersPost::InvalidArgumentError) { build(%w[ok], market: market) }
+      assert_equal message, error.message
+    end
+  end
+
+  def test_a_position_snapshot_hands_on_every_field_under_its_own_name
+    full = { 'symbol' => 'ESZ7', 'asset_class' => 'futures', 'side' => 'long', 'quantity' => '1', 'average_entry_price' => '2', 'unrealized_pl' => '3', 'market_value' => '4', 'current_price' => '5', 'cost_basis' => '6', 'lastday_price' => '7', 'unrealized_intraday_pl' => '8', 'value_currency' => 'CHF', 'point_value' => '9', 'min_move' => '10', 'asset_id' => 'asset-11', 'ticker_id' => 'ticker-12', 'underlying_symbol' => 'ES', 'strike_price' => '13', 'option_type' => 'call', 'expiration_date' => '2027-03-19' }
+    new_fields = %w[cost_basis lastday_price unrealized_intraday_pl value_currency point_value min_move asset_id ticker_id unrealized_pl market_value]
+    none = full.merge(new_fields.to_h { |key| [key, nil] })
+    frame = { 'type' => 'snapshot', 'ts' => '2027-01-01T00:00:00Z', 'subscription_id' => 'sub_1', 'connection_account_id' => 'acc', 'mode' => 'paper', 'broker_slug' => 'alpaca', 'platform_broker_slug' => 'alpaca', 'stream' => 'positions', 'seq' => 9, 'as_of' => '2027-01-01T00:00:00Z', 'reason' => 'subscribe', 'part' => 1, 'parts' => 1 }.merge('data' => [full, none])
+
+    snapshot = Stream::Parser.parse(:trading, JSON.generate(frame))
+    assert_equal full, snapshot.items.first
+    assert_equal new_fields.to_h { |key| [key, nil] }, snapshot.items.last.slice(*new_fields)
   end
 
   def test_the_parser_keeps_unknown_fields_and_survives_garbage
@@ -884,13 +967,21 @@ class StreamTest < Minitest::Test
   # and the socket then drops. `after` is what the later hellos list.
   def replayed_after(change = {}, before: [account('kept'), account('gone')], after: before, market: nil, trading: nil, expect: 1)
     @gateway.accounts_for = ->(ticket) { ticket.end_with?('-1') ? before : after }
+    first = []
+    lock = Mutex.new
+    endpoints = [market, trading].compact.size
     @gateway.on_subscribe = lambda do |driver, state, message|
       @gateway.confirm(driver, state, message)
       # each endpoint has a socket of its own, and each drops once
       next unless state[:ticket].end_with?('-1')
 
       access_changed(driver, state, **change) unless change.empty?
-      driver.close('restart', 4503)
+      # The endpoints share the first ticket: a socket dropped before the other endpoint has connected would have that one
+      # take the next ticket, and its first subscribe read as a second one.
+      lock.synchronize do
+        first << driver
+        first.each { |held| held.close('restart', 4503) } if first.size == endpoints
+      end
     end
     stream, = build(%w[grant], market: market, trading: trading)
     Thread.new { stream.each { nil } }
@@ -1488,6 +1579,10 @@ class StreamTest < Minitest::Test
       { 'type' => 'position', 'seq' => event.seq, 'symbol' => event.symbol, 'side' => event.side, 'closed' => event.closed, 'quantity' => event.quantity,
         'average_entry_price' => event.average_entry_price }
     when Stream::Quote then { 'type' => 'quote', 'symbol' => event.symbol, 'bid' => event.bid, 'ask' => event.ask, 'broker_slug' => event.source['broker_slug'] }
+    when Stream::Bar
+      { 'type' => 'bar', 'symbol' => event.symbol, 'timeframe' => event.timeframe, 'session' => event.session, 'time' => event.time.utc.iso8601,
+        'open' => event.open, 'high' => event.high, 'low' => event.low, 'close' => event.close, 'volume' => event.volume, 'closed' => event.closed,
+        'broker_slug' => event.source['broker_slug'] }
     when Stream::AccountStatus then { 'type' => 'account.status', 'state' => event.state, 'channel' => event.channel }
     when Stream::ErrorMessage then { 'type' => 'error', 'code' => event.code, 'message' => event.message }
     else flunk "a real frame was read as #{event.class}"
@@ -1728,6 +1823,28 @@ class StreamTest < Minitest::Test
     assert_equal [first, second, third], [queue.pop, queue.pop, queue.pop]
     assert pushed.pop
     assert_equal 1, queue.dropped
+    producer.join(1)
+  ensure
+    queue&.close(drain: false)
+  end
+
+  def test_drop_oldest_drops_a_forming_bar_only_when_a_newer_state_of_it_is_queued
+    queue = Stream::EventQueue.new(3, :drop_oldest)
+    other = parsed_bar(timeframe: '5m')
+    closed = parsed_bar(close: '3', closed: true)
+    later = parsed_bar(time: '2026-01-02T15:05:00Z')
+    # the third state of the bar takes the place of the first, and the closed one that of the second
+    [other, parsed_bar(close: '1'), parsed_bar(close: '2'), closed, later].each { |event| queue.push(event) }
+    assert_equal 2, queue.dropped
+
+    # what is left has no newer state, and a closed bar is kept even when its correction comes
+    correction = parsed_bar(close: '4', closed: true)
+    pushed = Thread::Queue.new
+    producer = Thread.new { pushed << queue.push(correction) }
+    Thread.pass until producer.stop?
+    assert_equal [other, closed, later, correction], Array.new(4) { queue.pop }
+    assert pushed.pop
+    assert_equal 2, queue.dropped
     producer.join(1)
   ensure
     queue&.close(drain: false)
@@ -2157,6 +2274,67 @@ class StreamTest < Minitest::Test
       end
     end
     assert_includes error.message, 'no trading endpoint'
+  end
+
+  APP_EVENT_FRAMES = [
+    { 'type' => 'signal', 'ts' => '2026-01-02T15:04:05.482Z', 'subscriptions' => ['s1'], 'stream' => 'signals', 'event' => 'created',
+      'event_id' => '01948a2e-7c31-7d5a-9b64-2f1e8c0a9d37', 'account_id' => '0b9f3c1e-2a54-4c6d-8f10-7a3e5d9c4b21',
+      'occurred_at' => '2026-01-02T15:04:05Z', 'data' => { 'id' => '3a9d', 'webhook_id' => '6f1c' } },
+    { 'type' => 'trade', 'ts' => '2026-01-02T15:04:05.482Z', 'subscriptions' => ['s1'], 'stream' => 'trades', 'event' => 'submitted',
+      'event_id' => '01948a2e-7c31-7d5a-9b64-2f1e8c0a9d38', 'account_id' => '0b9f3c1e-2a54-4c6d-8f10-7a3e5d9c4b21',
+      'occurred_at' => '2026-01-02T15:04:05Z',
+      'data' => { 'id' => '8c2f1f4e-6a1d-4b7a-9a43-0f6b9d2c7e15', 'subscription_id' => '5d1a7c93-0b8e-4a26-b7f4-6e3c9d02a148',
+                  'strategy_id' => '2e7b4a90-1c35-4f82-9d6a-b08c5e13f7a2', 'status' => 'submitted' } },
+    # a kind the gem has never heard of
+    { 'type' => 'strategy', 'ts' => '2026-01-02T15:04:05.482Z', 'subscriptions' => ['s1'], 'stream' => 'strategies', 'event' => 'paused',
+      'event_id' => '01948a2e-7c31-7d5a-9b64-2f1e8c0a9d39', 'account_id' => '0b9f3c1e-2a54-4c6d-8f10-7a3e5d9c4b21',
+      'occurred_at' => '2026-01-02T15:04:05Z', 'data' => { 'id' => '2e7b', 'later' => { 'kept' => true } } }
+  ].freeze
+
+  def test_app_events_of_known_and_new_kinds_are_read_by_their_shape
+    APP_EVENT_FRAMES.each do |frame|
+      event = Stream::Parser.parse(:events, JSON.generate(frame))
+
+      assert_instance_of Stream::AppEvent, event
+      %w[type ts subscriptions stream event event_id account_id data].each { |field| assert_equal frame[field], event[field], field }
+      assert_equal Time.utc(2026, 1, 2, 15, 4, 5), event.occurred_at
+      assert_equal frame, event.raw
+    end
+  end
+
+  def test_a_frame_that_lacks_part_of_the_app_event_shape_stays_unknown
+    frame = APP_EVENT_FRAMES.last
+    %w[event_id stream event account_id occurred_at data].each do |field|
+      assert_instance_of Stream::Unknown, Stream::Parser.parse(:events, JSON.generate(frame.except(field))), field
+    end
+  end
+
+  def test_an_app_events_stream_connects_to_the_events_endpoint_and_yields_the_event
+    @gateway.on_subscribe = lambda do |driver, state, message|
+      @gateway.confirm(driver, state, message)
+      @gateway.say(driver, state, **APP_EVENT_FRAMES[1].transform_keys(&:to_sym))
+    end
+    stream, = build(%w[ok], market: nil, app_events: true)
+    event = collect(stream) { |item| :done if item.is_a?(Stream::AppEvent) }.last
+
+    assert_equal :events, event.endpoint
+    assert_equal 'submitted', event.data['status']
+    assert_equal '/stream/events', @gateway.entries(:path).first.value
+    assert_equal 'ok-1', @gateway.entries(:handshake).first.ticket
+    assert_equal({ 'op' => 'subscribe', 'id' => 'e1', 'channels' => %w[signals trades] }, @gateway.received('subscribe').first.value)
+  end
+
+  def test_an_app_events_subscription_can_name_a_new_channel
+    stream, = build(%w[ok], market: nil, app_events: { channels: [:strategies] })
+    collect(stream) do |event|
+      if event.is_a?(Stream::Hello)
+        assert_equal 'e2', stream.subscribe(:events, channels: %w[trades])
+      end
+      :done if @gateway.received('subscribe').size >= 2
+    end
+
+    assert_equal [{ 'op' => 'subscribe', 'id' => 'e1', 'channels' => ['strategies'] }, { 'op' => 'subscribe', 'id' => 'e2', 'channels' => ['trades'] }],
+                 @gateway.received('subscribe').map(&:value)
   end
 
   def test_subscribe_refuses_what_is_not_a_subscription
