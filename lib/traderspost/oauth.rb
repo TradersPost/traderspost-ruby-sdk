@@ -16,12 +16,14 @@ module TradersPost
     WRITE_TRADING_LIVE = 'write:trading:live'
     STREAM_MARKET = 'stream:market'
     STREAM_TRADING = 'stream:trading'
+    # App events (signals and trades). Not in {defaults}: ask for it, as a server without it refuses the whole sign-in.
+    STREAM_EVENTS = 'stream:events'
 
     # Every scope of the API.
-    ALL = [READ_ACCOUNT, READ_TRADING, WRITE_CONFIG, WRITE_TRADING_PAPER, WRITE_TRADING_LIVE, STREAM_MARKET, STREAM_TRADING].freeze
+    ALL = [READ_ACCOUNT, READ_TRADING, WRITE_CONFIG, WRITE_TRADING_PAPER, WRITE_TRADING_LIVE, STREAM_MARKET, STREAM_TRADING, STREAM_EVENTS].freeze
 
-    # The scopes to ask for when the app has no reason to ask for more: everything except trading with real money, which an app asks for on
-    # purpose with {WRITE_TRADING_LIVE}.
+    # The scopes to ask for when the app has no reason to ask for more: everything except trading with real money and app events, which an app asks for on
+    # purpose with {WRITE_TRADING_LIVE} and {STREAM_EVENTS}.
     # @return [Array<String>]
     def self.defaults
       [READ_ACCOUNT, READ_TRADING, WRITE_CONFIG, WRITE_TRADING_PAPER, STREAM_MARKET, STREAM_TRADING]
@@ -71,8 +73,8 @@ module TradersPost
     end
   end
 
-  # The sign-in of an app that acts for other people: it builds the authorization request, reads the redirect, trades the code for tokens and
-  # renews them (OAuth 2.1 authorization code with PKCE). It needs no token and no {Client}: give the access token it returns to
+  # The sign-in of an app that acts for other people: it builds the authorization request, reads the redirect, trades the code for tokens,
+  # renews them and revokes them (OAuth 2.1 authorization code with PKCE). It needs no token and no {Client}: give the access token it returns to
   # `TradersPost::Client.new`. It holds no state a call changes, so one instance is shared by every thread.
   #
   #   oauth = TradersPost::OAuth.new(client_id: 'my-app')
@@ -103,7 +105,8 @@ module TradersPost
     # What the authorization server says about itself (RFC 8414).
     OAuthMetadata = Struct.new(:issuer, :authorization_endpoint, :token_endpoint, :registration_endpoint, :scopes_supported, :response_types_supported,
                           :grant_types_supported, :code_challenge_methods_supported, :token_endpoint_auth_methods_supported,
-                          :authorization_response_iss_parameter_supported, :client_id_metadata_document_supported, keyword_init: true)
+                          :authorization_response_iss_parameter_supported, :client_id_metadata_document_supported,
+                          :revocation_endpoint, keyword_init: true)
 
     # What the API says about itself as a resource (RFC 9728): which authorization servers issue its tokens.
     ProtectedResourceMetadata = Struct.new(:resource, :authorization_servers, :scopes_supported, :bearer_methods_supported, keyword_init: true)
@@ -371,8 +374,8 @@ module TradersPost
     end
     private_class_method :parse_retry_after
 
-    # @param base_url [String, nil] the API's address; the production API when omitted. The token and registration endpoints are found under it
-    #   unless named below
+    # @param base_url [String, nil] the API's address; the production API when omitted. The token, registration and revocation
+    #   endpoints are found under it unless named below
     # @param client_id [String, nil] the app: a registered id, or the https address of its client metadata document
     # @param client_secret [String, nil] the secret of a confidential app, nil for a public one. Keep it out of source control
     # @param client_auth [Symbol, String, nil] how the secret is sent: `:none`, `:client_secret_post` or `:client_secret_basic`. `:client_secret_post`
@@ -384,18 +387,20 @@ module TradersPost
     # @param ca_file [String, nil] a PEM bundle of certificate authorities to trust, for a private CA
     # @param proxy [String, nil] a proxy as libcurl reads one, `[scheme://][user:password@]host[:port]` (http, https, socks4, socks5...);
     #   `''` uses none at all, not even one of the environment
-    # @param authorization_endpoint [String, nil] instead of the production sign-in page; {#with_metadata} sets the three endpoints from what the
+    # @param authorization_endpoint [String, nil] instead of the production sign-in page; {#with_metadata} sets the four endpoints from what the
     #   server said about itself
     # @param token_endpoint [String, nil] instead of `<base_url>/oauth/token`
     # @param registration_endpoint [String, nil] instead of `<base_url>/oauth/register`
+    # @param revocation_endpoint [String, nil] instead of `<base_url>/oauth/revoke`
     # @raise [ConfigurationError] for a base URL or an endpoint that is not an https address (http is for `localhost`, `127.0.0.1` and `[::1]`
     #   only), that holds user information (`user:password@`), whitespace, a control character or a backslash, for a timeout that is not finite
     #   and positive, a secret method without a secret, or an unknown method
     def initialize(client_id: nil, base_url: nil, client_secret: nil, client_auth: nil, http_client: nil, timeout: Client::DEFAULT_TIMEOUT,
-                   user_agent: nil, ca_file: nil, proxy: nil, authorization_endpoint: nil, token_endpoint: nil, registration_endpoint: nil)
+                   user_agent: nil, ca_file: nil, proxy: nil, authorization_endpoint: nil, token_endpoint: nil, registration_endpoint: nil,
+                   revocation_endpoint: nil)
       @options = { client_id: client_id, base_url: base_url, client_secret: client_secret, client_auth: client_auth, http_client: http_client,
                    timeout: timeout, user_agent: user_agent, ca_file: ca_file, proxy: proxy, authorization_endpoint: authorization_endpoint,
-                   token_endpoint: token_endpoint, registration_endpoint: registration_endpoint }.freeze
+                   token_endpoint: token_endpoint, registration_endpoint: registration_endpoint, revocation_endpoint: revocation_endpoint }.freeze
       @base_url = checked_base_url(base_url)
       @client_id = client_id
       @client_secret = client_secret.nil? || client_secret.to_s.empty? ? nil : client_secret.to_s
@@ -413,6 +418,7 @@ module TradersPost
       @authorization_endpoint = checked_endpoint(authorization_endpoint, 'authorization_endpoint')
       @token_endpoint = checked_endpoint(token_endpoint, 'token_endpoint')
       @registration_endpoint = checked_endpoint(registration_endpoint, 'registration_endpoint')
+      @revocation_endpoint = checked_endpoint(revocation_endpoint, 'revocation_endpoint')
       @user_agent = HeaderValue.user_agent(user_agent)
     end
 
@@ -425,7 +431,7 @@ module TradersPost
         value.to_s.strip.empty? ? @options[name] : value
       end
       self.class.new(**@options, authorization_endpoint: announced.call(:authorization_endpoint), token_endpoint: announced.call(:token_endpoint),
-                                 registration_endpoint: announced.call(:registration_endpoint))
+                                 registration_endpoint: announced.call(:registration_endpoint), revocation_endpoint: announced.call(:revocation_endpoint))
     end
 
     # Reads the authorization server's description from the API host (`/.well-known/oauth-authorization-server`). The document must name the
@@ -448,7 +454,8 @@ module TradersPost
         code_challenge_methods_supported: strings(data['code_challenge_methods_supported']),
         token_endpoint_auth_methods_supported: strings(data['token_endpoint_auth_methods_supported']),
         authorization_response_iss_parameter_supported: data['authorization_response_iss_parameter_supported'] == true,
-        client_id_metadata_document_supported: data['client_id_metadata_document_supported'] == true
+        client_id_metadata_document_supported: data['client_id_metadata_document_supported'] == true,
+        revocation_endpoint: string(data['revocation_endpoint'])
       )
     end
 
@@ -566,6 +573,23 @@ module TradersPost
       token(form, refresh_token.to_s)
     end
 
+    # Ends a token, as an app does when the person signs out. Give it the refresh token: that ends the whole grant, its access tokens and open
+    # streams too. An access token ends alone, and the refresh token keeps working.
+    #
+    # A token that has expired, was already revoked or is not known is no error, so after a call that ends without an answer it is safe to
+    # call again.
+    #
+    # @param token [String]
+    # @return [nil]
+    # @raise [InvalidArgumentError] before anything is sent
+    # @raise [OAuthError]
+    def revoke(token)
+      raise InvalidArgumentError, 'a revoke needs the token' if token.to_s.empty?
+
+      client_request(@revocation_endpoint || "#{@base_url}/oauth/revoke", [['token', token]], status_only: true)
+      nil
+    end
+
     # The secret is left out on purpose.
     def inspect
       "#<#{self.class.name} base_url=#{@base_url.inspect} client_id=#{@client_id.inspect} client_auth=#{@client_auth.inspect}>"
@@ -632,7 +656,8 @@ module TradersPost
       value.is_a?(Integer) ? value : nil
     end
 
-    def token(form, previous_refresh)
+    # Sends a form that proves the client: to the token and to the revocation endpoint.
+    def client_request(url, form, **options)
       headers = {}
       case @client_auth
       when :client_secret_basic
@@ -643,8 +668,11 @@ module TradersPost
       else
         form += [['client_id', @client_id.to_s]]
       end
-      data = send_request(:post, @token_endpoint || "#{@base_url}/oauth/token", body: URI.encode_www_form(form),
-                                                                                 content_type: 'application/x-www-form-urlencoded', headers: headers, secret: true)
+      send_request(:post, url, body: URI.encode_www_form(form), content_type: 'application/x-www-form-urlencoded', headers: headers, **options)
+    end
+
+    def token(form, previous_refresh)
+      data = client_request(@token_endpoint || "#{@base_url}/oauth/token", form, secret: true)
       access_token = data['access_token']
       unless access_token.is_a?(String) && !access_token.empty?
         raise bad_answer('the token answer has no access_token', 200, secret: true)
@@ -689,8 +717,9 @@ module TradersPost
     end
 
     # Sends the request without a bearer token, follows no redirect, and reads an answer of 2xx as a JSON object and any other as an {OAuthError}.
-    # A failure to get an answer is a {ConnectionError} or a {TimeoutError}.
-    def send_request(verb, url, body: nil, content_type: nil, headers: {}, secret: false)
+    # A failure to get an answer is a {ConnectionError} or a {TimeoutError}. With `status_only` a 2xx is the whole answer: its body is
+    # not looked at, and the result is nil.
+    def send_request(verb, url, body: nil, content_type: nil, headers: {}, secret: false, status_only: false)
       request_headers = { 'Accept' => 'application/json', 'User-Agent' => @user_agent }.merge(headers)
       request_headers['Content-Type'] = content_type unless content_type.nil?
       options = { method: verb, headers: request_headers, timeout: @timeout, followlocation: false, accept_encoding: 'gzip' }
@@ -713,6 +742,8 @@ module TradersPost
         nil
       end
       response = @http_client ? @http_client.call(request) : request.run
+      return if status_only && response.code.to_i.between?(200, 299)
+
       host = URI.parse(url).host.to_s
       raise_without_answer(response, host) unless too_large || (secret && whole_answer?(response, received))
 

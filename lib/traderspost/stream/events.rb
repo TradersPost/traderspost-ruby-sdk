@@ -1,10 +1,11 @@
 # frozen_string_literal: true
 
 require 'json'
+require 'time'
 
 module TradersPost
   class Stream
-    # Every message of the stream is one of these structs. All have `endpoint` (`:market` or `:trading`) and `raw`, the message as the
+    # Every message of the stream is one of these structs. All have `endpoint` (`:market`, `:trading` or `:events`) and `raw`, the message as the
     # server sent it (a Hash), so a field this gem does not know yet is still there. Decimals are Strings, as in the REST API.
     Hello = Struct.new(:endpoint, :ts, :session_id, :expires_at, :heartbeat_interval_ms, :limits, :accounts, :sources, :raw, keyword_init: true)
     Subscribed = Struct.new(:endpoint, :ts, :id, :subscription_id, :channels, :accounts, :sources, :rejected_symbols, :min_interval_ms, :raw, keyword_init: true)
@@ -15,7 +16,17 @@ module TradersPost
     Reauthorized = Struct.new(:endpoint, :ts, :id, :expires_at, :raw, keyword_init: true)
     Pong = Struct.new(:endpoint, :ts, :id, :raw, keyword_init: true)
     # `source` has `connection_account_id`, `mode`, `broker_slug` and `platform_broker_slug` for an account, or `source` for a feed.
-    Quote = Struct.new(:endpoint, :ts, :subscriptions, :source, :symbol, :asset_class, :bid, :ask, :last, :mark, :quoted_at, :status, :raw, keyword_init: true)
+    Quote = Struct.new(:endpoint, :ts, :subscriptions, :source, :symbol, :asset_class, :bid, :ask, :last, :mark, :quoted_at, :status, :point_value, :min_move, :base_min_move, :account_conversion, :raw, keyword_init: true)
+    # A candlestick bar, forming or closed, with the readers of a {TradersPost::Bar} (`time` is a Time, `volume` may be nil). It is the
+    # whole bar: replace the one you hold with the same `time`. `closed` is false while it is forming, and a closed bar can be sent again,
+    # corrected. `session` is `regular` or `extended` for stocks, `continuous` for every other market. Bars missed while disconnected are
+    # not sent again: read them with `client.bars.list`.
+    Bar = Struct.new(:endpoint, :ts, :subscriptions, :source, :symbol, :timeframe, :session, :time, :open, :high, :low, :close, :volume, :closed, :raw, keyword_init: true) do
+      # What two states of one bar share. @api private
+      def identity
+        [source, symbol, timeframe, session, time, subscriptions]
+      end
+    end
     # `order` is a {TradersPost::Order} (nil when the message could not be read as one: see `raw`), `fill` the execution, if any.
     OrderUpdate = Struct.new(:endpoint, :ts, :subscriptions, :connection_account_id, :mode, :broker_slug, :platform_broker_slug, :seq, :event, :order, :fill, :raw, keyword_init: true)
     # A position change, not a full position: `closed` is true once the position is flat, and `average_entry_price` is nil when the broker gives none.
@@ -34,7 +45,11 @@ module TradersPost
     # The server refused a command; the socket stays open. Branch on `code`.
     ErrorMessage = Struct.new(:endpoint, :ts, :id, :code, :message, :errors, :raw, keyword_init: true)
     Goodbye = Struct.new(:endpoint, :ts, :reason, :reconnect_after_ms, :raw, keyword_init: true)
-    # A message type this version of the gem does not know. Never an error.
+    # Something that happened on the TradersPost account, such as a signal received or a trade done. `type`, `stream` and `event` are
+    # Strings that gain values over time. `data` is a Hash with String keys that carries the ids to read it with from the REST API;
+    # `occurred_at` is a Time. Events are not replayed, and one can arrive twice: drop a repeat by its `event_id`.
+    AppEvent = Struct.new(:endpoint, :ts, :subscriptions, :type, :stream, :event, :event_id, :account_id, :occurred_at, :data, :raw, keyword_init: true)
+    # A message type this version of the gem does not know, or a `bar` without its data. Never an error.
     Unknown = Struct.new(:endpoint, :type, :raw, keyword_init: true)
     # Something the client did or noticed, in a plain sentence in `message` (never a ticket or a token). `kind` is one of:
     # - `:session_failed`: a new session (`POST /v1/streaming/sessions`) could not be opened; the client retries after a back-off;
@@ -67,12 +82,20 @@ module TradersPost
 
       def build(endpoint, type, raw)
         method = HANDLERS[type]
-        method ? send(method, endpoint, raw) : Unknown.new(endpoint: endpoint, type: type, raw: raw)
+        return send(method, endpoint, raw) if method
+        # by shape, not by type: a kind of event added to the API later is read too
+        return app_event(endpoint, raw) if app_event?(raw)
+
+        Unknown.new(endpoint: endpoint, type: type, raw: raw)
+      end
+
+      def app_event?(raw)
+        raw['data'].is_a?(Hash) && %w[event_id stream event account_id occurred_at].all? { |key| raw[key].is_a?(String) }
       end
 
       HANDLERS = {
         'hello' => :hello, 'subscribed' => :subscribed, 'unsubscribed' => :unsubscribed, 'modified' => :modified,
-        'reauthorized' => :reauthorized, 'pong' => :pong, 'quote' => :quote, 'order' => :order, 'position' => :position,
+        'reauthorized' => :reauthorized, 'pong' => :pong, 'quote' => :quote, 'bar' => :bar, 'order' => :order, 'position' => :position,
         'snapshot' => :snapshot, 'account.status' => :account_status, 'source.status' => :source_status,
         'access.changed' => :access_changed, 'error' => :error, 'goodbye' => :goodbye
       }.freeze
@@ -108,7 +131,21 @@ module TradersPost
         data = raw['data'].is_a?(Hash) ? raw['data'] : {}
         Quote.new(endpoint: endpoint, ts: raw['ts'], subscriptions: raw['subscriptions'] || [], source: raw['source'], symbol: data['symbol'],
                   asset_class: data['asset_class'], bid: data['bid'], ask: data['ask'], last: data['last'], mark: data['mark'],
-                  quoted_at: data['quoted_at'], status: data['status'], raw: raw)
+                  quoted_at: time(data['quoted_at']), status: data['status'], point_value: data['point_value'],
+                  min_move: data['min_move'], base_min_move: data['base_min_move'], account_conversion: data['account_conversion'], raw: raw)
+      end
+
+      def bar(endpoint, raw)
+        data = raw['data'].is_a?(Hash) ? raw['data'] : {}
+        opened = time(data['time'])
+        texts = data.values_at('symbol', 'timeframe', 'session', 'open', 'high', 'low', 'close')
+        unless opened && texts.all?(String) && [true, false].include?(data['closed'])
+          return Unknown.new(endpoint: endpoint, type: raw['type'], raw: raw)
+        end
+
+        Bar.new(endpoint: endpoint, ts: raw['ts'], subscriptions: raw['subscriptions'] || [], source: raw['source'], symbol: data['symbol'],
+                timeframe: data['timeframe'], session: data['session'], time: opened, open: data['open'], high: data['high'],
+                low: data['low'], close: data['close'], volume: data['volume'], closed: data['closed'], raw: raw)
       end
 
       def order(endpoint, raw)
@@ -147,12 +184,25 @@ module TradersPost
         AccessChanged.new(endpoint: endpoint, ts: raw['ts'], added: raw['added'] || [], removed: raw['removed'] || [], grant_version: raw['grant_version'], raw: raw)
       end
 
+      def app_event(endpoint, raw)
+        AppEvent.new(endpoint: endpoint, ts: raw['ts'], subscriptions: raw['subscriptions'] || [], type: raw['type'], stream: raw['stream'],
+                     event: raw['event'], event_id: raw['event_id'], account_id: raw['account_id'], occurred_at: time(raw['occurred_at']),
+                     data: raw['data'], raw: raw)
+      end
+
       def error(endpoint, raw)
         ErrorMessage.new(endpoint: endpoint, ts: raw['ts'], id: raw['id'], code: raw['code'], message: raw['message'], errors: raw['errors'] || [], raw: raw)
       end
 
       def goodbye(endpoint, raw)
         Goodbye.new(endpoint: endpoint, ts: raw['ts'], reason: raw['reason'], reconnect_after_ms: raw['reconnect_after_ms'], raw: raw)
+      end
+
+      # A time as REST gives it; nil when there is none or it cannot be read.
+      def time(value)
+        Time.iso8601(value) if value.is_a?(String)
+      rescue ArgumentError
+        nil
       end
 
       # The REST model of an order, read leniently; nil when the object is not one the model can hold.

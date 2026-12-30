@@ -119,16 +119,17 @@ module TradersPost
       ResponseClient.new(self, @resource_names)
     end
 
-    # Real-time quotes, orders and positions over WebSockets. Needs the `websocket-driver` gem. See {TradersPost::Stream}.
+    # Real-time quotes, bars, orders, positions and app events over WebSockets. Needs the `websocket-driver` gem. See {TradersPost::Stream}.
     #
     #   client.stream(market: %w[AAPL MSFT], trading: true).each { |event| puts event.class }
     #
     # @param gateway_url [String, nil] (in `options`) another gateway for this stream only; see {#initialize}
-    # @param market [Array<String>, Hash, nil] the symbols to follow
+    # @param market [Array<String>, Hash, nil] the symbols to quote, or `{ channels: %w[bars], symbols:, timeframe: }`
     # @param trading [true, Hash, nil] `true` for orders and positions
+    # @param app_events [true, Hash, nil] `true` for the account's app events (signals and trades), or `{ channels: }`
     # @return [TradersPost::Stream]
-    def stream(market: nil, trading: nil, **options)
-      Stream.new(self, market: market, trading: trading, **{ ca_file: @ca_file, proxy: @proxy, gateway_url: @gateway_url }.merge(options))
+    def stream(market: nil, trading: nil, app_events: nil, **options)
+      Stream.new(self, market: market, trading: trading, app_events: app_events, **{ ca_file: @ca_file, proxy: @proxy, gateway_url: @gateway_url }.merge(options))
     end
 
     # The token is left out on purpose.

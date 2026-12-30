@@ -8,7 +8,7 @@ read and change your account, strategies, subscriptions, orders and positions fr
 | Package | gem `traderspost` (`require 'traderspost'`) |
 | Requires | Ruby 3.1 or newer |
 | API | `https://api.traderspost.io`, version 1 (`/v1`) |
-| Status | **Preview.** Version 0.5.0 is published to RubyGems. |
+| Status | **Preview.** Version 0.6.0 is published to RubyGems. |
 
 ## Install
 
@@ -61,7 +61,7 @@ token for [Authentication](#authentication): the account of the person who appro
    `http` is accepted only for `localhost`, `127.0.0.1` and `[::1]`.
 2. **Build the authorization request** with `oauth.new_authorization_request(redirect_uri:, scopes:)`: the address to send the person to, the redirect address you
    registered, and the scopes you ask for (`TradersPost::Scope` and `TradersPost::Scope.defaults`; leave them out and the request names none, which the API reads as the
-   two read scopes only; the helpers' default set, which you pass yourself, is read, configuration, paper trading and the two streams,
+   two read scopes only; the helpers' default set, which you pass yourself, is read, configuration, paper trading and the market and trading streams,
    never live trading). It returns `url`, `state` and `code_verifier`. Keep the state and the
    code verifier on your server, in the person's session, **never in the address or the browser**.
 3. **Send the person to the address.** They sign in to TradersPost and approve or refuse.
@@ -85,6 +85,9 @@ token for [Authentication](#authentication): the account of the person who appro
    if those have expired. It stores them **without** the refresh token before it sends it, so none is there to be sent twice, and stores
    the new tokens before it lets the lock go. If the renewal fails, it puts the old token back and never sends it again itself: another
    program, or a restart, may try it once. A program that finds no refresh token signs the person in again.
+8. **Sign the person out** with `oauth.revoke(token)` and the refresh token: it ends the whole grant, its access tokens and open streams
+   too. Then forget the stored tokens. Given an access token it ends only that one. A token that has expired or was already revoked is no
+   error, so a call that ended without an answer is safe to send again. It cancels no order and closes no position.
 
 The tokens come back as `TradersPost::OAuth::TokenSet`. The SDK does not store them, does not renew them by itself and does not listen for the
 redirect: your app does, in the way its kind of app does it (a web page, a command line tool on a loopback address, a private-use
@@ -533,24 +536,26 @@ Do not build an amount from a binary float: `0.1 + 0.2` is not `0.3`.
 
 ## Streaming
 
-Streaming gives you real-time **quotes, orders and positions** over WebSockets, as typed messages. It speaks the protocol of the
+Streaming gives you real-time **quotes, candlestick bars, orders, positions and app events** (such as signals and trades) over WebSockets, as typed
+messages. It speaks the protocol of the
 [streaming guide](https://docs.traderspost.io/docs/developer-resources/public-api-streaming), and a stream only reads: it never places,
 changes or cancels an order. Decimals are strings, as everywhere in the SDK.
 
-The API has two endpoints, one for market data and one for trading, and the token needs the scope of each one you use:
+The API has three endpoints, for market data, trading and app events, and the token needs the scope of each one you use:
 
 | Endpoint | Carries | Scope |
 |---|---|---|
-| market | `quotes` | `stream:market` |
+| market | `quotes` and `bars` | `stream:market` |
 | trading | `orders` and `positions` | `stream:trading` |
+| events | app events, such as `signals` and `trades` | `stream:events` |
 
 A **session** (`POST /v1/streaming/sessions`) lists the endpoints your token may use with one single-use **ticket** for each, the
 `accounts` it can carry (with the `channels` each may receive) and the `limits` of your plan. The SDK opens a session for every connection,
-connects each socket with its ticket, subscribes, and opens only the sockets your subscriptions need: quotes use the market endpoint,
-orders and positions the trading endpoint. A plan allows a few connections for each endpoint (the `limits` of the session say how many), and
+connects each socket with its ticket, subscribes, and opens only the sockets your subscriptions need: quotes and bars use the market endpoint,
+orders and positions the trading endpoint, app events the events endpoint. A plan allows a few connections for each endpoint (the `limits` of the session say how many), and
 a newer connection beyond that closes the oldest with `4409`.
 
-`client.stream` follows quotes, orders and positions in real time. It needs one extra gem, `websocket-driver`, which the REST client does not use: add `gem 'websocket-driver', '~> 0.7'` to your `Gemfile` (see [Install](#install)). Without it, `client.stream` raises `TradersPost::StreamDependencyError`, whose message names that line.
+`client.stream` follows quotes, bars, orders and positions in real time. It needs one extra gem, `websocket-driver`, which the REST client does not use: add `gem 'websocket-driver', '~> 0.7'` to your `Gemfile` (see [Install](#install)). Without it, `client.stream` raises `TradersPost::StreamDependencyError`, whose message names that line.
 
 Quotes:
 
@@ -612,9 +617,46 @@ rescue TradersPost::StreamClosedError => e
 end
 ```
 
-`market:` takes symbols (or `{ symbols:, sources:, accounts:, min_interval_ms: }`; `accounts:` is `'all'` or connection account ids; `symbols:` is always required, `sources:` or not) and opens the market endpoint; `trading: true` (or `{ channels:, accounts:, asset_classes:, events: }`) opens the trading endpoint for orders and positions. Ask for one or both.
+App events (the token needs `stream:events`, and the session then has the `events` endpoint). Events are not replayed, so read from REST after
+every connect, and drop a repeat by its `event_id`:
 
-`each` yields one struct per message: `Hello`, `Subscribed`, `Quote`, `OrderUpdate`, `PositionUpdate`, `Snapshot`, `AccountStatus`, `SourceStatus`, `AccessChanged`, `ErrorMessage`, `Goodbye` and the rest, all in `TradersPost::Stream`. Decimals are strings, as in REST. Each has `endpoint` (`:market` or `:trading`) and `raw`, the message as a Hash, so a field the gem does not know yet is still there. A message type the gem does not know arrives as `Unknown`, never as an error. `Notice` and `Closed` tell you what the client did. Without a block, `each` returns an `Enumerator`. The stream runs on one thread for each endpoint.
+```ruby
+# frozen_string_literal: true
+
+# Streams the app events of your account (signals and trades) until you press Ctrl-C. Needs: gem install websocket-driver, and a token
+# with the stream:events scope.
+# Run: TRADERSPOST_TOKEN=tp_pat_... ruby examples/stream_app_events.rb
+require 'set'
+require 'traderspost'
+
+client = TradersPost::Client.new(ENV.fetch('TRADERSPOST_TOKEN'))
+stream = client.stream(app_events: true)
+seen = Set.new
+
+trap('INT') { Thread.new { stream.stop } }
+
+begin
+  stream.each do |event|
+    case event
+    when TradersPost::Stream::Subscribed
+      # nothing is replayed: after every connect, read what happened meanwhile from the REST API
+      puts 'connected'
+    when TradersPost::Stream::AppEvent
+      next unless seen.add?(event.event_id)
+
+      puts "#{event.type} #{event.event} #{event.data['id']}"
+    when TradersPost::Stream::Notice
+      warn "#{event.endpoint}: #{event.message}"
+    end
+  end
+rescue TradersPost::StreamClosedError => e
+  abort "the stream was refused (#{e.close_code}): #{e.message}"
+end
+```
+
+`market:` takes symbols to quote (or `{ symbols:, channels:, sources:, accounts:, min_interval_ms:, timeframe:, session: }`; `channels:` is `%w[quotes]`, the default, `%w[bars]` or both, and bars need a `timeframe:`; `accounts:` is `'all'` or connection account ids; `symbols:` is always required, `sources:` or not) and opens the market endpoint; `trading: true` (or `{ channels:, accounts:, asset_classes:, events: }`) opens the trading endpoint for orders and positions; `app_events: true` (or `{ channels: }`, by default `signals` and `trades`) opens the events endpoint. Ask for one or more.
+
+`each` yields one struct per message: `Hello`, `Subscribed`, `Quote`, `Bar`, `OrderUpdate`, `PositionUpdate`, `Snapshot`, `AccountStatus`, `SourceStatus`, `AccessChanged`, `AppEvent`, `ErrorMessage`, `Goodbye` and the rest, all in `TradersPost::Stream`. Decimals are strings, as in REST. Each has `endpoint` (`:market`, `:trading` or `:events`) and `raw`, the message as a Hash, so a field the gem does not know yet is still there. A message type the gem does not know arrives as `Unknown`, never as an error. `Notice` and `Closed` tell you what the client did. Without a block, `each` returns an `Enumerator`. The stream runs on one thread for each endpoint.
 
 **A streamed order is the REST `Order`.** An `order` message carries the complete order in the shape `GET /v1/connection-accounts/{id}/orders/{order_id}`
 answers, so `OrderUpdate#order` is a `TradersPost::Order`, the very model `client.orders.get` returns: the same members (`quantity`, `filled_quantity`,
@@ -633,17 +675,30 @@ A subscription names what to watch:
 - `sources` are TradersPost's own market data feeds (`massive`, `traderspost`: the `hello` lists them) for `quotes`. They are not accounts,
   they need no account at all, and naming only `sources` leaves `accounts` out.
 
+- App events take only their channels: an event belongs to your TradersPost account, not to a broker connection, so there are no
+  accounts or symbols.
+
 Every subscription is sent again after each reconnect, so you subscribe once. A subscription over the limits of your plan is refused.
 
 The gateway limits how fast commands may arrive, so the SDK paces what it sends: more than 15 subscriptions take a moment to start (100
 take about 11 seconds), and so they do again after a reconnect. Those already accepted deliver meanwhile.
 
-Change what you follow while it runs: `stream.subscribe(:market, %w[TSLA])` (or `stream.subscribe(:trading, channels: %w[orders])`) sends the subscription on the live socket within a fraction of a second, repeats it after every reconnect, and answers an id (`"m2"`). `stream.unsubscribe(id)` ends it; the subscriptions you started with are `"m1"` (market) and `"t1"` (trading). Both are safe from any thread, and `subscribe` connects an endpoint the stream is not on yet. When the session has no address for that endpoint (a token without `stream:trading`, or only TradersPost Paper accounts), the subscription ends with a `Notice` of kind `:no_endpoint` and the rest of the stream goes on; with nothing else subscribed, `each` raises `TradersPost::ConfigurationError`.
+Change what you follow while it runs: `stream.subscribe(:market, %w[TSLA])` (or `stream.subscribe(:market, channels: %w[bars], symbols: %w[AAPL], timeframe: '5m', session: 'extended')`, or `stream.subscribe(:trading, channels: %w[orders])`) sends the subscription on the live socket within a fraction of a second, repeats it after every reconnect, and answers an id (`"m2"`). `stream.unsubscribe(id)` ends it; the subscriptions you started with are `"m1"` (market), `"t1"` (trading) and `"e1"` (app events; add one with `stream.subscribe(:events, channels: %w[trades])`). Both are safe from any thread, and `subscribe` connects an endpoint the stream is not on yet. When the session has no address for that endpoint (a token without `stream:trading`, or only TradersPost Paper accounts), the subscription ends with a `Notice` of kind `:no_endpoint` and the rest of the stream goes on; with nothing else subscribed, `each` raises `TradersPost::ConfigurationError`.
+
+### App events
+
+The events endpoint tells you what happens on your account: `signals` as they are received and `trades` as they are done.
+Name the `analytics` channel to hear when your saved Analytics results change. The token needs `stream:events`, which is not among the scopes an OAuth sign-in asks for by default: ask for it. An event names what happened (`type`,
+`event`) and carries the ids to read it with in `data`. New kinds of event and new `event` values are added over time, so pass through or
+ignore what you do not know.
+
+There is no `seq`, snapshot or replay. An event that happens while you are not connected is not sent later: after every connect and
+reconnect, read what you need from the REST API. Now and then an event arrives twice: drop a repeat by its `event_id`.
 
 ### TradersPost Paper accounts
 
-A TradersPost Paper account is an account like any other, and it **streams quotes only**: its `channels` are `["quotes"]`, there is no
-orders or positions stream for it, and naming it for them is refused by the gateway with `insufficient_scope`. A token whose only streamable
+A TradersPost Paper account is an account like any other, and it **streams market data only**: its `channels` are `quotes` and, where its
+market data has them, `bars`, there is no orders or positions stream for it, and naming it for them is refused by the gateway with `validation_failed`. A token whose only streamable
 account is a Paper account (with `stream:market`) therefore gets a **market-only session**: the market endpoint, no trading endpoint. Its
 quotes arrive tagged with the Paper account's id, for `accounts` `"all"` or for its id. `sources` stay available to name TradersPost's own
 feeds. For orders and positions, stream a broker account that carries them (a broker's own paper account works), or poll the REST API
@@ -653,6 +708,38 @@ A subscription to orders or positions on a session with no trading endpoint (the
 carries orders and positions) is never retried: the stream ends at once, without connecting, with an error that says the session has no
 trading endpoint. A token with only `stream:trading` and no account that streams orders or positions has no session at all: the API
 answers `422` `no_streamable_accounts`.
+
+### Live bars
+
+A chart needs the bars there are and the ones that come. Read the first with a `list` of the bars resource, stream the second, and take both
+from the same account or source: the bars of two sources differ.
+
+```ruby
+account = 'connection-account-id'
+stream = client.stream(market: { channels: %w[bars], symbols: %w[BTC-USD], timeframe: '5m', accounts: [account] })
+chart = {}
+
+stream.each do |event|
+  case event
+  when TradersPost::Stream::Subscribed
+    # The first connection, and every reconnect: the live bars that arrive meanwhile wait in the queue of the stream.
+    client.bars.list(account, 'BTC-USD', '5m').data.each { |bar| chart[bar.time] = bar }
+  when TradersPost::Stream::Bar
+    chart[event.time] = event # forming, then event.closed is true
+  end
+end
+```
+
+A bar arrives as a `TradersPost::Stream::Bar`: it has the readers of the `TradersPost::Bar` that `client.bars.list` returns, with `symbol`, `timeframe`, `session` and `closed`.
+
+- Each message carries the whole bar. Replace the one you hold with the same `time`. `closed` is false while the bar is forming.
+- A closed bar can be sent again when the broker corrects it, and a bar of a quiet minute can arrive closed after the next one began. So
+  place bars by `time`.
+- `volume` is null where the source counts none (forex), and can be while a bar is forming.
+- To leave no hole, subscribe first and hold what arrives, then read the history, then merge by `time` and let the live bar win. Do the same
+  after a reconnect, from your last closed bar: missed bars are not sent again.
+- The connection to the broker or the feed can drop while yours stays up. Then no reconnect tells you: an `account.status` (or
+  `source.status`) for the channel `bars` says `reconnecting`, and later `open`. Read the history again when it is `open` again.
 
 `client.stream(market: { symbols: %w[AAPL], accounts: 'all' })` delivers quotes tagged with the Paper account's id (name its `connection_account_id` instead of `'all'` to follow just that account). `sources` name TradersPost's own feeds (`massive`, `traderspost`) and need no account at all, for example `client.stream(market: { symbols: %w[AAPL], sources: %w[massive] })`.
 
@@ -677,7 +764,7 @@ You read messages; the stream does the rest, for each socket on its own:
 
 Delivery is at most once and there is no replay. After every reconnect the trading stream begins with new **snapshots** of orders and
 positions: replace what you hold with a snapshot, do not merge it (a large state arrives in chunks that share a `seq`). Quotes have no
-snapshots: the next quote replaces the last. Each order and position event carries a `seq` that rises by one for each account and stream,
+snapshots: the next quote replaces the last. Bars have none either: read the ones you missed again. Each order and position event carries a `seq` that rises by one for each account and stream,
 so a `seq` that skips means you missed something: ask for new snapshots.
 
 A `Notice` has `endpoint`, `kind`, `message` (a plain sentence, never a ticket or token) and, for a reconnect, `wait` (seconds) and `attempt`. Its `kind` is one of:
@@ -689,7 +776,7 @@ A `Notice` has `endpoint`, `kind`, `message` (a plain sentence, never a ticket o
 | `:renew_failed` | The session could not be renewed before it ends. | Tries again after 30 seconds, then 60, 120 and so on up to 5 minutes (longer when the API sent `Retry-After`, honored in full up to an hour), and reconnects when the session ends. A 4xx answer other than 408 and 429 stops the renewals. |
 | `:silent` | Nothing arrived for `silence_limit` seconds (60). | Closes the socket and reconnects. |
 | `:no_endpoint` | The session has no address for an endpoint `subscribe` added (no scope, or no account that carries orders and positions). `error` is a `ConfigurationError`. | Ends that endpoint; the other goes on. |
-| `:reconnecting` | A reconnect is scheduled, `wait` seconds from now. `attempt` is its number, counted from 1 (it starts again at 1 after a connection that stayed up 30 seconds). `error` is what failed, when a session could not be opened: a failing token provider's own exception is its `cause`. | Reconnects. Subscriptions are sent again; a trading socket gets new snapshots. |
+| `:reconnecting` | A reconnect is scheduled, `wait` seconds from now. `attempt` is its number, counted from 1 (it starts again at 1 after a connection that stayed up 30 seconds). `error` is what failed, when a session could not be opened: a failing token provider's own exception is its `cause`. | Reconnects. Subscriptions are sent again; a trading socket gets new snapshots, and bars you missed are read again with `client.bars.list`. |
 
 A `Closed` has `endpoint`, `code`, `reason` and `action` (`:reconnect`, `:stop` for a `4410` with nothing subscribed, or `:fatal` for `4400`, `4403` and `4409`).
 
@@ -702,7 +789,7 @@ After `access.changed` the stream goes on with the accounts that are left, and a
 | `4403` | access removed (a revoked token, a lost scope) | stops with an error, no retry |
 | `4400` | protocol error | stops with an error, no retry |
 | `4410` | idle: nothing subscribed, or no ping answered | reconnects while you have a subscription there; otherwise ends that endpoint (a new subscribe opens it again, unless it was the last one and the stream has ended) |
-| `4409` | a newer connection of yours replaced this one | stops with an error (both endpoints, when one stream carries both), unless you ask to reconnect: two programs that share a token would otherwise replace each other for ever |
+| `4409` | a newer connection of yours replaced this one | stops with an error (every endpoint, when one stream carries several), unless you ask to reconnect: two programs that share a token would otherwise replace each other for ever |
 | any other (`1006`, `4401`, `4408`, `4429`, `4500`, `4503`, `4509`...) | the connection ended | reconnects with the back-off, new session |
 
 A session the API refuses with any 4xx but 408 and 429 (a revoked token, a missing scope, streaming not enabled, no streamable account),
@@ -715,16 +802,17 @@ A subscription the server refuses (an `error` in answer to a subscribe) ends the
 accepted and no pending subscription. While another subscription is live, the refusal arrives as a message and the stream goes on. Either way the
 error says which subscription was refused.
 
-Close `4403` and `4400` raise `TradersPost::StreamClosedError` from `each`, with `close_code` and `endpoint`. A refused session raises the API error of its status (an invalid token is an `AuthenticationError`; streaming not enabled for the account is a `ValidationError` with the code `streaming_not_available`). Close `4409` (a newer connection replaced this one) raises `TradersPost::StreamReplacedError`, a `StreamClosedError`, after the events before it, and ends both endpoints; pass `reconnect_replaced: true` to reconnect instead. Close `4410` (idle) reconnects an endpoint that has a subscription; one with none ends, and a new `subscribe` opens it again while the other endpoint keeps the stream running. When it was the last one the stream has ended: build a new one. A subscription the server refuses is an `ErrorMessage` while another one is accepted or waiting for its answer; when none is left, `each` raises `TradersPost::StreamSubscriptionRefusedError` (a `StreamClosedError` whose `subscription_id` names it, such as `m1`, with no `close_code`) after that message.
+Close `4403` and `4400` raise `TradersPost::StreamClosedError` from `each`, with `close_code` and `endpoint`. A refused session raises the API error of its status (an invalid token is an `AuthenticationError`; streaming not enabled for the account is a `ValidationError` with the code `streaming_not_available`). Close `4409` (a newer connection replaced this one) raises `TradersPost::StreamReplacedError`, a `StreamClosedError`, after the events before it, and ends every endpoint; pass `reconnect_replaced: true` to reconnect instead. Close `4410` (idle) reconnects an endpoint that has a subscription; one with none ends, and a new `subscribe` opens it again while another endpoint keeps the stream running. When it was the last one the stream has ended: build a new one. A subscription the server refuses is an `ErrorMessage` while another one is accepted or waiting for its answer; when none is left, `each` raises `TradersPost::StreamSubscriptionRefusedError` (a `StreamClosedError` whose `subscription_id` names it, such as `m1`, with no `close_code`) after that message.
 
 ### Slow readers
 
 Quotes are conflated by design: you get the latest quote of a symbol, not every tick (ticks of one symbol within about 16 ms arrive as the
 latest, and `min_interval_ms` paces them further). Between the socket and your code there is a bounded queue of 1000 messages.
-Orders, positions and snapshots are never dropped silently. A reader that stays far behind is handled by the server, which sends only the latest quote
+Orders, positions, snapshots and closed bars are never dropped silently; an unread forming bar is only ever replaced by a newer state of the same
+bar. A reader that stays far behind is handled by the server, which sends only the latest quote
 of each symbol and, at a backlog of about 2 MiB, closes the socket with `4509`; the stream reconnects and the snapshots bring you up to date.
 
-Messages wait in a queue of `buffer:` events (1000). With the default `overflow: :block`, a full queue stops the socket from being read, so a consumer that cannot keep up is closed by the server with `4509` and the stream reconnects and recovers from the snapshots; with `overflow: :drop_oldest` the oldest queued quote is dropped instead, and `stream.dropped` counts them; orders, positions and other messages are never dropped, so a queue full of them blocks. Do slow work in another thread or queue, not in the `each` block.
+Messages wait in a queue of `buffer:` events (1000). With the default `overflow: :block`, a full queue stops the socket from being read, so a consumer that cannot keep up is closed by the server with `4509` and the stream reconnects and recovers from the snapshots (read bars again); with `overflow: :drop_oldest` the oldest queued quote is dropped instead, or the state of a forming bar when a newer state of the same bar is queued, and `stream.dropped` counts them; closed bars, orders, positions and other messages are never dropped, so a queue full of them blocks. Do slow work in another thread or queue, not in the `each` block.
 
 ### Closing
 
@@ -807,11 +895,11 @@ To test against the real API, use a paper account and a token made with the **Pa
 ## Versioning
 
 The SDK follows [semantic versioning](https://semver.org): a patch release never changes the API. While it is in preview (`0.x`) a
-minor version may change the API, so pin the minor version you use; every release is listed in the releases of the repository. Pin it in your Gemfile: `gem 'traderspost', '~> 0.5.0'`.
+minor version may change the API, so pin the minor version you use; every release is listed in the releases of the repository. Pin it in your Gemfile: `gem 'traderspost', '~> 0.6.0'`.
 
-The API it talks to is versioned in the path (`/v1`), and a new version of this SDK never changes what `/v1` does. `/v1` changes only
-in ways that keep working code working: a new member in an answer and a new value of an enumeration are not breaking changes, so the SDK
-reads them instead of failing.
+The API it talks to is served under `/v1` and is **pre-stable** while its version starts with `0`: a new version of the API can break
+a client, and a new SDK version follows it. A new member in an answer and a new value of an enumeration are never breaking changes: the
+SDK reads them instead of failing.
 
 Enums are plain strings: a value the API adds later is passed through, and the model keeps it and sends it back unchanged.
 

@@ -28,7 +28,7 @@ module TradersPost
     end
   end
 
-  # A newer connection replaced this one (close `4409`). It ends the whole stream, both endpoints, unless `reconnect_replaced: true`:
+  # A newer connection replaced this one (close `4409`). It ends the whole stream, every endpoint, unless `reconnect_replaced: true`:
   # two programs that reconnected would replace each other for ever.
   class StreamReplacedError < StreamClosedError; end
 
@@ -44,7 +44,7 @@ module TradersPost
     end
   end
 
-  # Real-time quotes, orders and positions over the two WebSocket endpoints of the API.
+  # Real-time quotes, bars, orders, positions and app events over the three WebSocket endpoints of the API.
   #
   #   stream = client.stream(market: %w[AAPL MSFT], trading: true)
   #   stream.each do |event|
@@ -66,6 +66,9 @@ module TradersPost
   # not ping) and then one every 125 ms: more than 15 subscriptions take a moment to start (100 take about 11 seconds).
   #
   # `each` yields every message as a struct (see {TradersPost::Stream} constants) and {Notice} and {Closed} events for what the client did.
+  # App events (`app_events: true`, such as signals and trades; scope `stream:events`) arrive as {AppEvent}. They are not replayed: read what
+  # happened while disconnected from the REST API, and drop a repeat by its `event_id`.
+  #
   # A message this version does not know arrives as {Unknown} with its `raw` hash; a field it does not know is in `raw`.
   #
   # Close codes: `4400` and `4403` raise {StreamClosedError} from `each`, and `4409` (replaced by a newer connection) raises its subclass
@@ -77,7 +80,8 @@ module TradersPost
   #
   # Backpressure: events wait in a queue of `buffer` items. With `overflow: :block` (the default) a full queue stops the socket thread
   # reading, so a consumer that is too slow is eventually closed by the server with `4509` and the stream reconnects. With
-  # `overflow: :drop_oldest` the oldest queued quote is dropped instead (counted by {#dropped}); when none is queued, the queue blocks.
+  # `overflow: :drop_oldest` the oldest queued quote, or state of a forming bar that a newer state of the same bar follows, is dropped
+  # instead (counted by {#dropped}); when none is queued, the queue blocks.
   #
   # A stream is used once. {#stop} is safe from any thread, can be called any number of times, and ends every thread and socket.
   # Tokens and tickets are never written to an error message or a {Notice}.
@@ -87,6 +91,9 @@ module TradersPost
     include RedactedJson
 
     SUBPROTOCOL = 'traderspost.v1'
+    # Per endpoint: the prefix of its subscription ids and the method that builds its subscribe command.
+    ENDPOINTS = { market: ['m', :market_command], trading: ['t', :trading_command], events: ['e', :app_events_command] }.freeze
+    private_constant :ENDPOINTS
     MONOTONIC = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
     WALL = -> { Time.now }
     FATAL_CODES = [4400, 4403].freeze
@@ -108,7 +115,7 @@ module TradersPost
     COMMAND_INTERVAL = 0.125
     # How long (seconds) {Stream#stop} waits for a session request, and so for a `token_provider:`, before it sends the thread `kill`.
     SESSION_STOP_WAIT = 1
-    # A session opened for one endpoint is shared with the other endpoint of the same stream when that one asks within this many seconds.
+    # A session opened for one endpoint is shared with the other endpoints of the same stream that ask within this many seconds.
     SESSION_SHARE_WINDOW = 10
     SOCKET_ERRORS = [IOError, SystemCallError, SocketError, OpenSSL::SSL::SSLError, Timeout::Error].freeze
 
@@ -250,9 +257,8 @@ module TradersPost
 
             if @items.size < @limit
               break
-            elsif @overflow == :drop_oldest && (quote = @items.index { |queued| queued.is_a?(Quote) })
-              # only a quote is replaced by a later one: an order, a position or a notice is never dropped
-              @items.delete_at(quote)
+            elsif @overflow == :drop_oldest && (replaced = oldest_replaced(item))
+              @items.delete_at(replaced)
               @dropped += 1
               break
             end
@@ -287,6 +293,21 @@ module TradersPost
           @drain &&= drain
           @not_empty.broadcast
           @not_full.broadcast
+        end
+      end
+
+      private
+
+      # The index of the oldest event a later one stands for: a quote, or a forming bar when a newer state of the same bar is queued or is
+      # the `item` to come. A closed bar, an order, a position, an app event or a notice is never dropped.
+      def oldest_replaced(item)
+        newest = nil
+        @items.index do |queued|
+          next true if queued.is_a?(Quote)
+          next false unless queued.is_a?(Bar) && !queued.closed
+
+          newest ||= [*@items, item].grep(Bar).to_h { |bar| [bar.identity, bar] }
+          !newest[queued.identity].equal?(queued)
         end
       end
     end
@@ -837,12 +858,12 @@ module TradersPost
       end
 
       # The session has no address for this endpoint. For `trading` that is a token without `stream:trading`, or a session none of whose
-      # accounts carries orders and positions (TradersPost Paper carries quotes only, a broker's own paper account streams orders);
-      # for `market` it is a token without `stream:market`.
+      # accounts carries orders and positions (TradersPost Paper carries quotes and bars only, a broker's own paper account streams orders);
+      # for `market` and `events` it is a token without `stream:market` or `stream:events`.
       def missing_endpoint_message
         if @name == :trading
           'the session has no trading endpoint, so orders and positions cannot be streamed: the token lacks the stream:trading scope, or none ' \
-            'of its accounts carries orders and positions (a TradersPost Paper account carries quotes only; a broker\'s own paper account ' \
+            'of its accounts carries orders and positions (a TradersPost Paper account carries quotes and bars only; a broker\'s own paper account ' \
             'streams orders). Follow orders and positions with orders.list and positions.list instead, or ask for market: only'
         else
           "the session has no #{@name} endpoint: the token needs the stream:#{@name} scope"
@@ -897,8 +918,11 @@ module TradersPost
                 :max_attempts, :reconnect_replaced, :jitter, :socket_factory, :wall, :proxy, :gateway_url
 
     # @param client [TradersPost::Client]
-    # @param market [Array<String>, Hash, nil] symbols to follow, or `{ symbols:, sources:, accounts:, min_interval_ms: }`
+    # @param market [Array<String>, Hash, nil] symbols to quote, or `{ symbols:, channels:, sources:, accounts:, min_interval_ms:, timeframe:, session: }`:
+    #   `channels:` is `%w[quotes]` (the default), `%w[bars]` or both; bars need a `timeframe:` ({BarTimeframe}) and, for stocks, take a `session:` ({BarSessionChoice})
     # @param trading [true, Hash, nil] `true` for orders and positions of every account, or `{ channels:, accounts:, asset_classes:, events: }`
+    # @param app_events [true, Hash, nil] `true` for the account's app events (signals and trades), or `{ channels: }` to name them; a
+    #   channel added to the API later works by naming it. Needs the `stream:events` scope. They are on the `:events` endpoint.
     # @param buffer [Integer] events held between the sockets and the consumer
     # @param overflow [:block, :drop_oldest] what a full buffer does
     # @param reconnect_replaced [Boolean] reconnect after close `4409`, which another connection of yours caused, instead of raising {StreamReplacedError}
@@ -917,7 +941,7 @@ module TradersPost
     # @param sleeper [#call, nil] called with the seconds of a back-off instead of waiting; for tests
     # @param jitter [#call, nil] a number in 0...1; for tests
     # @param poll_interval [Numeric] seconds a socket waits for data before it checks the timers and `stop`
-    def initialize(client, market: nil, trading: nil, buffer: 1000, overflow: :block, reconnect_replaced: false, ping_interval: 20,
+    def initialize(client, market: nil, trading: nil, app_events: nil, buffer: 1000, overflow: :block, reconnect_replaced: false, ping_interval: 20,
                    silence_limit: 60, renew_before: 180, max_attempts: nil, ca_file: nil, connect_timeout: 10, proxy: nil,
                    gateway_url: nil, socket_factory: nil, clock: nil, wall_clock: nil, sleeper: nil, jitter: nil, poll_interval: 0.25)
       raise InvalidArgumentError, 'overflow must be :block or :drop_oldest' unless %i[block drop_oldest].include?(overflow)
@@ -926,8 +950,9 @@ module TradersPost
         raise InvalidArgumentError, "#{option} must be a positive number of seconds" unless value.is_a?(Numeric) && value.positive?
       end
 
-      commands = { market: market_command(market, 'm1'), trading: trading_command(trading, 't1') }.compact
-      raise InvalidArgumentError, 'ask for at least one stream: market: (symbols) or trading: true' if commands.empty?
+      commands = { market: market_command(market, 'm1'), trading: trading_command(trading, 't1'),
+                   events: app_events_command(app_events, 'e1') }.compact
+      raise InvalidArgumentError, 'ask for at least one stream: market: (symbols), trading: true or app_events: true' if commands.empty?
 
       @runners = commands.to_h { |name, command| [name, new_runner(name, [command])] }
 
@@ -1006,7 +1031,7 @@ module TradersPost
       @stopped
     end
 
-    # Whether some connection of the stream, on either endpoint, has said hello. @api private
+    # Whether some connection of the stream, on any endpoint, has said hello. @api private
     def greeted?
       @greeted
     end
@@ -1027,13 +1052,13 @@ module TradersPost
     alias to_s inspect
 
     # Adds a subscription while the stream runs (or before it starts). It is sent on the live socket within one poll interval and
-    # again after every reconnect. `spec` is what `market:` or `trading:` take. Answers the id the server echoes in `Subscribed`.
+    # again after every reconnect. `spec` is what `market:`, `trading:` or (for `:events`) `app_events:` take. Answers the id the server echoes in `Subscribed`.
     # An endpoint the stream is not on yet is connected for it.
-    # @param endpoint [:market, :trading]
+    # @param endpoint [:market, :trading, :events]
     # @return [String] the id to pass to {#unsubscribe}
     def subscribe(endpoint, spec = true)
       name = endpoint.to_sym
-      raise InvalidArgumentError, 'the endpoint of a subscription is :market or :trading' unless %i[market trading].include?(name)
+      raise InvalidArgumentError, 'the endpoint of a subscription is :market, :trading or :events' unless ENDPOINTS.key?(name)
 
       @mutex.synchronize do
         raise InvalidArgumentError, 'the stream is stopped' if @stopped
@@ -1041,7 +1066,7 @@ module TradersPost
 
         runner = @runners[name] || new_runner(name).tap { |new| new.added = true }
         id = runner.subscriptions.add do |new_id|
-          command = name == :market ? market_command(spec, new_id) : trading_command(spec, new_id)
+          command = send(ENDPOINTS.fetch(name).last, spec, new_id)
           command || raise(InvalidArgumentError, "#{name}: needs a subscription")
         end
         if @runners.key?(name)
@@ -1055,7 +1080,7 @@ module TradersPost
       end
     end
 
-    # Ends a subscription made with {#subscribe}, or the one `market:` or `trading:` started with (`m1`, `t1`).
+    # Ends a subscription made with {#subscribe}, or the one `market:` or `trading:` started with (`m1`, `t1`, `e1`).
     # @return [Boolean] false when the id is not a subscription of this stream
     def unsubscribe(id)
       @runners.each_value.any? { |runner| runner.subscriptions.remove(id.to_s) }
@@ -1229,7 +1254,7 @@ module TradersPost
     end
 
     def new_runner(name, commands = [])
-      Runner.new(self, name, Subscriptions.new(name == :market ? 'm' : 't', commands))
+      Runner.new(self, name, Subscriptions.new(ENDPOINTS.fetch(name).first, commands))
     end
 
     def market_command(spec, id)
@@ -1241,7 +1266,11 @@ module TradersPost
       spec = spec.transform_keys(&:to_sym)
       raise InvalidArgumentError, 'market: needs symbols:' if Array(spec[:symbols]).empty?
 
-      subscribe_command(id, %w[quotes], spec, %i[symbols sources accounts min_interval_ms])
+      channels = Array(spec[:channels] || %w[quotes]).map(&:to_s)
+      bars = channels.include?('bars')
+      raise InvalidArgumentError, 'market: needs timeframe: for bars' if bars && spec[:timeframe].to_s.empty?
+
+      subscribe_command(id, channels, spec, %i[symbols sources accounts min_interval_ms] + (bars ? %i[timeframe session] : []))
     end
 
     def trading_command(spec, id)
@@ -1252,6 +1281,18 @@ module TradersPost
 
       spec = spec.transform_keys(&:to_sym)
       subscribe_command(id, Array(spec[:channels] || %w[orders positions]).map(&:to_s), spec, %i[accounts asset_classes events])
+    end
+
+    # An app event belongs to the TradersPost account, so there are no accounts or symbols. The channel names are not checked here: the
+    # server refuses one it does not have.
+    def app_events_command(spec, id)
+      return nil if spec.nil? || spec == false
+
+      spec = {} if spec == true
+      raise InvalidArgumentError, 'app_events: takes true or a Hash' unless spec.is_a?(Hash)
+
+      spec = spec.transform_keys(&:to_sym)
+      subscribe_command(id, Array(spec[:channels] || %w[signals trades]).map(&:to_s), spec, [])
     end
 
     def subscribe_command(id, channels, spec, keys)

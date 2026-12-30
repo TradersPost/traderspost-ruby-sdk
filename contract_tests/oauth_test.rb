@@ -411,12 +411,12 @@ class OAuthTest < Minitest::Test
   def test_every_address_is_https_or_the_machine_you_are_on
     ['https://api.example', 'http://localhost:8080', 'http://127.0.0.1:9', 'http://[::1]:9', 'HTTPS://API.EXAMPLE/'].each do |url|
       OAuthApi.new(base_url: url)
-      OAuthApi.new(client_id: 'a', authorization_endpoint: url, token_endpoint: url, registration_endpoint: url)
+      OAuthApi.new(client_id: 'a', authorization_endpoint: url, token_endpoint: url, registration_endpoint: url, revocation_endpoint: url)
     end
     ['http://api.example', 'http://localhost.example', 'http://127.0.0.2', 'http://10.0.0.1', 'ftp://api.example', '//api.example', 'api.example',
      'http://notlocalhost', 'http://api.localhost', 'http://app.localhost:8080'].each do |url|
       assert_raises(TradersPost::ConfigurationError, url) { OAuthApi.new(base_url: url) }
-      %i[authorization_endpoint token_endpoint registration_endpoint].each do |name|
+      %i[authorization_endpoint token_endpoint registration_endpoint revocation_endpoint].each do |name|
         assert_raises(TradersPost::ConfigurationError, "#{name} #{url}") { OAuthApi.new(client_id: 'a', name => url) }
       end
     end
@@ -425,7 +425,7 @@ class OAuthTest < Minitest::Test
   def test_metadata_with_an_insecure_endpoint_is_refused_before_any_call
     stub = Stub.new
     o = oauth(stub, client_id: 'a')
-    %i[authorization_endpoint token_endpoint registration_endpoint].each do |name|
+    %i[authorization_endpoint token_endpoint registration_endpoint revocation_endpoint].each do |name|
       meta = OAuthApi::OAuthMetadata.new(authorization_endpoint: 'https://a.example/authorize', token_endpoint: 'https://a.example/token',
                                     registration_endpoint: 'https://a.example/register', name => 'http://a.example/x')
 
@@ -521,6 +521,7 @@ class OAuthTest < Minitest::Test
     assert_raises(TradersPost::InvalidArgumentError) { o.exchange(code: 'c', redirect_uri: 'https://a/cb', code_verifier: 'short') }
     assert_raises(TradersPost::InvalidArgumentError) { o.exchange(code: 'c', redirect_uri: 'https://a/cb', code_verifier: "#{verifier}\n") }
     assert_raises(TradersPost::InvalidArgumentError) { o.refresh(refresh_token: '') }
+    assert_raises(TradersPost::InvalidArgumentError) { o.revoke('') }
     assert_empty stub.requests
   end
 
@@ -706,7 +707,8 @@ class OAuthTest < Minitest::Test
         'base url' => -> { OAuthApi.new(base_url: url) },
         'token endpoint' => -> { OAuthApi.new(token_endpoint: url) },
         'authorization endpoint' => -> { OAuthApi.new(authorization_endpoint: url) },
-        'registration endpoint' => -> { OAuthApi.new(registration_endpoint: url) }
+        'registration endpoint' => -> { OAuthApi.new(registration_endpoint: url) },
+        'revocation endpoint' => -> { OAuthApi.new(revocation_endpoint: url) }
       }
       builds.each do |where, build|
         if c['ok']
@@ -906,7 +908,7 @@ class OAuthTest < Minitest::Test
       error = assert_raises(TradersPost::ConfigurationError, url.inspect) { OAuthApi.new(base_url: url) }
 
       refute_includes error.message, 'pw'
-      %i[authorization_endpoint token_endpoint registration_endpoint].each do |name|
+      %i[authorization_endpoint token_endpoint registration_endpoint revocation_endpoint].each do |name|
         assert_raises(TradersPost::ConfigurationError, "#{name} #{url.inspect}") { OAuthApi.new(client_id: 'a', name => url) }
       end
       assert_raises(TradersPost::InvalidArgumentError, url.inspect) { OAuthApi.new.protected_resource_at(url) }
@@ -1040,6 +1042,20 @@ class OAuthTest < Minitest::Test
 
     assert_equal 'https://b.example/token', replaced.instance_variable_get(:@token_endpoint)
     assert_equal 'https://a.example/authorize', replaced.instance_variable_get(:@authorization_endpoint)
+  end
+
+  def test_a_revoke_needs_no_body_in_the_answer_and_goes_to_the_announced_endpoint
+    stub = Stub.new(200, '')
+    plain = oauth(stub, client_id: 'a')
+    announced = plain.with_metadata(OAuthApi::OAuthMetadata.new(revocation_endpoint: 'http://127.0.0.1:9/elsewhere'))
+    { plain => '/oauth/revoke', announced => '/elsewhere', announced.with_metadata(OAuthApi::OAuthMetadata.new) => '/elsewhere' }.each do |helpers, path|
+      assert_nil helpers.revoke('r1')
+      assert_equal "http://127.0.0.1:9#{path}", stub.last.base_url
+      assert_equal 'token=r1&client_id=a', stub.last.options[:body]
+    end
+    stub.reply = 'x' * ((1 << 20) + 1)
+
+    assert_nil plain.revoke('r1')
   end
 
   def test_an_oversize_answer_is_a_bad_response_and_no_error_chains_the_body
