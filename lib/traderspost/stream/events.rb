@@ -5,6 +5,11 @@ require 'time'
 
 module TradersPost
   class Stream
+    # Whose an event is. One of three, the members of the others being nil: a broker account (`connection_account_id`, `mode`, `broker_slug`,
+    # `platform_broker_slug`), a market data feed (`source`) or your TradersPost account (`account_id`). A member this gem does not know is
+    # in the message's `raw['context']`.
+    StreamContext = Struct.new(:connection_account_id, :mode, :broker_slug, :platform_broker_slug, :source, :account_id, keyword_init: true)
+
     # Every message of the stream is one of these structs. All have `endpoint` (`:market`, `:trading` or `:events`) and `raw`, the message as the
     # server sent it (a Hash), so a field this gem does not know yet is still there. Decimals are Strings, as in the REST API.
     Hello = Struct.new(:endpoint, :ts, :session_id, :expires_at, :heartbeat_interval_ms, :limits, :accounts, :sources, :raw, keyword_init: true)
@@ -15,42 +20,69 @@ module TradersPost
     Modified = Struct.new(:endpoint, :ts, :id, :subscription_id, :raw, keyword_init: true)
     Reauthorized = Struct.new(:endpoint, :ts, :id, :expires_at, :raw, keyword_init: true)
     Pong = Struct.new(:endpoint, :ts, :id, :raw, keyword_init: true)
-    # `source` has `connection_account_id`, `mode`, `broker_slug` and `platform_broker_slug` for an account, or `source` for a feed.
-    Quote = Struct.new(:endpoint, :ts, :subscriptions, :source, :symbol, :asset_class, :bid, :ask, :last, :mark, :quoted_at, :status, :point_value, :min_move, :base_min_move, :account_conversion, :raw, keyword_init: true)
+    # Every event ({Quote}, {Bar}, {OrderUpdate}, {PositionUpdate}, {Snapshot}, {StatusUpdate}, {AppEvent}, {AccessChanged}) has the same
+    # envelope: `subscriptions` (the ids of the subscriptions it is for, empty when it is about the whole connection), `context` (a
+    # {StreamContext}), `channel`, `event` (what happened, nil when the source does not name it, as for a quote, a bar and a position) and
+    # `occurred_at` (a Time, nil when the source does not say when; `ts` is when the server sent the message).
+    Quote = Struct.new(
+      :endpoint, :ts, :subscriptions, :context, :channel, :event, :occurred_at, :symbol, :asset_class, :bid, :ask, :last, :mark, :quoted_at, :status,
+      :point_value, :min_move, :base_min_move, :account_conversion, :raw, keyword_init: true
+    )
     # A candlestick bar, forming or closed, with the readers of a {TradersPost::Bar} (`time` is a Time, `volume` may be nil). It is the
     # whole bar: replace the one you hold with the same `time`. `closed` is false while it is forming, and a closed bar can be sent again,
     # corrected. `session` is `regular` or `extended` for stocks, `continuous` for every other market. Bars missed while disconnected are
     # not sent again: read them with `client.bars.list`.
-    Bar = Struct.new(:endpoint, :ts, :subscriptions, :source, :symbol, :timeframe, :session, :time, :open, :high, :low, :close, :volume, :closed, :raw, keyword_init: true) do
+    Bar = Struct.new(
+      :endpoint, :ts, :subscriptions, :context, :channel, :event, :occurred_at, :symbol, :timeframe, :session, :time, :open, :high, :low, :close,
+      :volume, :closed, :raw, keyword_init: true
+    ) do
       # What two states of one bar share. @api private
       def identity
-        [source, symbol, timeframe, session, time, subscriptions]
+        [context, symbol, timeframe, session, time, subscriptions]
       end
     end
-    # `order` is a {TradersPost::Order} (nil when the message could not be read as one: see `raw`), `fill` the execution, if any.
-    OrderUpdate = Struct.new(:endpoint, :ts, :subscriptions, :connection_account_id, :mode, :broker_slug, :platform_broker_slug, :seq, :event, :order, :fill, :raw, keyword_init: true)
+    # `order` is a {TradersPost::Order} (nil when the message could not be read as one: see `raw`), `fill` the execution that
+    # caused the change (a Hash, nil when it filled nothing).
+    OrderUpdate = Struct.new(:endpoint, :ts, :subscriptions, :context, :channel, :event, :occurred_at, :seq, :order, :fill, :raw, keyword_init: true)
     # A position change, not a full position: `closed` is true once the position is flat, and `average_entry_price` is nil when the broker gives none.
     PositionUpdate = Struct.new(
-      :endpoint, :ts, :subscriptions, :connection_account_id, :mode, :broker_slug, :platform_broker_slug, :seq,
+      :endpoint, :ts, :subscriptions, :context, :channel, :event, :occurred_at, :seq,
       :symbol, :asset_class, :side, :quantity, :closed, :average_entry_price, :raw, keyword_init: true
     )
-    # `items` are {TradersPost::Order}s for the `orders` stream and Hashes for `positions`. A large state comes in `parts`.
+    # `items` are {TradersPost::Order}s for the `orders` channel and Hashes for `positions`. A large state comes in `parts`.
     Snapshot = Struct.new(
-      :endpoint, :ts, :subscription_id, :connection_account_id, :mode, :broker_slug, :platform_broker_slug, :stream, :seq, :as_of, :reason, :part, :parts, :items, :raw,
-      keyword_init: true
+      :endpoint, :ts, :subscriptions, :context, :channel, :event, :occurred_at, :seq, :as_of, :reason, :part, :parts, :items, :raw, keyword_init: true
     )
-    AccountStatus = Struct.new(:endpoint, :ts, :connection_account_id, :mode, :broker_slug, :platform_broker_slug, :channel, :state, :reason, :since, :raw, keyword_init: true)
-    SourceStatus = Struct.new(:endpoint, :ts, :source, :channel, :state, :reason, :since, :raw, keyword_init: true)
-    AccessChanged = Struct.new(:endpoint, :ts, :added, :removed, :grant_version, :raw, keyword_init: true)
+    # The connection behind a channel changed: `state` is `connecting`, `open`, `reconnecting` or `closed` (a String that can gain values), and
+    # `reason` says why it is not `open`, nil while it is and when no reason is known. `context` says whose it is: a broker account, a market
+    # data feed (`source`) or your TradersPost account (`account_id`). For the last it is the state of the app events (`channel` is `signals`,
+    # `trades` ...): the events that happen while it is not `open` are not sent later, so read what you need from the REST API.
+    StatusUpdate = Struct.new(:endpoint, :ts, :subscriptions, :context, :channel, :event, :occurred_at, :state, :reason, :since, :raw, keyword_init: true)
+    # The accounts the credential may stream changed: `added` and `removed` are Hashes, and `grant_version` is a hash to compare for equality
+    # only. It is about the whole connection: `subscriptions` is empty and `context` nil.
+    AccessChanged = Struct.new(
+      :endpoint, :ts, :subscriptions, :context, :channel, :event, :occurred_at, :added, :removed, :grant_version, :raw, keyword_init: true
+    )
     # The server refused a command; the socket stays open. Branch on `code`.
     ErrorMessage = Struct.new(:endpoint, :ts, :id, :code, :message, :errors, :raw, keyword_init: true)
     Goodbye = Struct.new(:endpoint, :ts, :reason, :reconnect_after_ms, :raw, keyword_init: true)
-    # Something that happened on the TradersPost account, such as a signal received or a trade done. `type`, `stream` and `event` are
-    # Strings that gain values over time. `data` is a Hash with String keys that carries the ids to read it with from the REST API;
-    # `occurred_at` is a Time. Events are not replayed, and one can arrive twice: drop a repeat by its `event_id`.
-    AppEvent = Struct.new(:endpoint, :ts, :subscriptions, :type, :stream, :event, :event_id, :account_id, :occurred_at, :data, :raw, keyword_init: true)
-    # A message type this version of the gem does not know, or a `bar` without its data. Never an error.
-    Unknown = Struct.new(:endpoint, :type, :raw, keyword_init: true)
+    # What an {AppEvent} is about, as the ids to read it with from the REST API. A member this gem does not know is in the event's `data`.
+    StreamSignal = Struct.new(:id, :webhook_id, keyword_init: true)
+    StreamTrade = Struct.new(:id, :subscription_id, :strategy_id, :status, keyword_init: true)
+    # `id` is that of the TradersPost account.
+    StreamAnalytics = Struct.new(:id, keyword_init: true)
+    # Something that happened on the TradersPost account, such as a signal received or a trade done. `type`, `channel` and `event` are
+    # Strings that gain values over time. `signal` (a {StreamSignal}), `trade` (a {StreamTrade}) and `analytics` (a {StreamAnalytics}) say
+    # what it is about, the ones of another type being nil; `data` is the Hash with String keys they are read from, so that of a type added
+    # later is `event.data[event.type]`. `context.account_id` is the TradersPost account. Events are not replayed, and one can arrive twice:
+    # drop a repeat by its `event_id`.
+    AppEvent = Struct.new(
+      :endpoint, :ts, :subscriptions, :context, :channel, :event, :occurred_at, :type, :event_id, :signal, :trade, :analytics, :data, :raw,
+      keyword_init: true
+    )
+    # A message type this version of the gem does not know, or a `bar` without its data. Never an error. When it is an event it has the
+    # envelope of every event, with `data` as it came (a Hash); each member is nil when the message has none.
+    Unknown = Struct.new(:endpoint, :type, :ts, :subscriptions, :context, :channel, :event, :occurred_at, :data, :raw, keyword_init: true)
     # Something the client did or noticed, in a plain sentence in `message` (never a ticket or a token). `kind` is one of:
     # - `:session_failed`: a new session (`POST /v1/streaming/sessions`) could not be opened; the client retries after a back-off;
     # - `:connect_failed`: the socket could not be opened (network, TLS, proxy) or the handshake was refused;
@@ -86,18 +118,18 @@ module TradersPost
         # by shape, not by type: a kind of event added to the API later is read too
         return app_event(endpoint, raw) if app_event?(raw)
 
-        Unknown.new(endpoint: endpoint, type: type, raw: raw)
+        unknown(endpoint, raw)
       end
 
       def app_event?(raw)
-        raw['data'].is_a?(Hash) && %w[event_id stream event account_id occurred_at].all? { |key| raw[key].is_a?(String) }
+        raw['data'].is_a?(Hash) && %w[event_id event channel].all? { |key| raw[key].is_a?(String) } &&
+          raw['context'].is_a?(Hash) && raw['context']['account_id'].is_a?(String)
       end
 
       HANDLERS = {
         'hello' => :hello, 'subscribed' => :subscribed, 'unsubscribed' => :unsubscribed, 'modified' => :modified,
         'reauthorized' => :reauthorized, 'pong' => :pong, 'quote' => :quote, 'bar' => :bar, 'order' => :order, 'position' => :position,
-        'snapshot' => :snapshot, 'account.status' => :account_status, 'source.status' => :source_status,
-        'access.changed' => :access_changed, 'error' => :error, 'goodbye' => :goodbye
+        'snapshot' => :snapshot, 'status' => :status, 'access.changed' => :access_changed, 'error' => :error, 'goodbye' => :goodbye
       }.freeze
 
       def hello(endpoint, raw)
@@ -128,66 +160,62 @@ module TradersPost
       end
 
       def quote(endpoint, raw)
-        data = raw['data'].is_a?(Hash) ? raw['data'] : {}
-        Quote.new(endpoint: endpoint, ts: raw['ts'], subscriptions: raw['subscriptions'] || [], source: raw['source'], symbol: data['symbol'],
-                  asset_class: data['asset_class'], bid: data['bid'], ask: data['ask'], last: data['last'], mark: data['mark'],
+        data = named(raw, 'quote')
+        Quote.new(**envelope(endpoint, raw), symbol: data['symbol'], asset_class: data['asset_class'], bid: data['bid'], ask: data['ask'], last: data['last'], mark: data['mark'],
                   quoted_at: time(data['quoted_at']), status: data['status'], point_value: data['point_value'],
                   min_move: data['min_move'], base_min_move: data['base_min_move'], account_conversion: data['account_conversion'], raw: raw)
       end
 
       def bar(endpoint, raw)
-        data = raw['data'].is_a?(Hash) ? raw['data'] : {}
+        data = named(raw, 'bar')
         opened = time(data['time'])
         texts = data.values_at('symbol', 'timeframe', 'session', 'open', 'high', 'low', 'close')
         unless opened && texts.all?(String) && [true, false].include?(data['closed'])
-          return Unknown.new(endpoint: endpoint, type: raw['type'], raw: raw)
+          return unknown(endpoint, raw)
         end
 
-        Bar.new(endpoint: endpoint, ts: raw['ts'], subscriptions: raw['subscriptions'] || [], source: raw['source'], symbol: data['symbol'],
-                timeframe: data['timeframe'], session: data['session'], time: opened, open: data['open'], high: data['high'],
+        Bar.new(**envelope(endpoint, raw), symbol: data['symbol'], timeframe: data['timeframe'], session: data['session'], time: opened, open: data['open'], high: data['high'],
                 low: data['low'], close: data['close'], volume: data['volume'], closed: data['closed'], raw: raw)
       end
 
       def order(endpoint, raw)
-        OrderUpdate.new(endpoint: endpoint, ts: raw['ts'], subscriptions: raw['subscriptions'] || [], connection_account_id: raw['connection_account_id'],
-                        mode: raw['mode'], broker_slug: raw['broker_slug'], platform_broker_slug: raw['platform_broker_slug'], seq: raw['seq'],
-                        event: raw['event'], order: model(raw['data']), fill: raw['fill'], raw: raw)
+        data = raw['data'].is_a?(Hash) ? raw['data'] : {}
+        OrderUpdate.new(**envelope(endpoint, raw), seq: raw['seq'], order: model(data['order']), fill: data['fill'], raw: raw)
       end
 
       def position(endpoint, raw)
-        data = raw['data'].is_a?(Hash) ? raw['data'] : {}
-        PositionUpdate.new(endpoint: endpoint, ts: raw['ts'], subscriptions: raw['subscriptions'] || [], connection_account_id: raw['connection_account_id'],
-                           mode: raw['mode'], broker_slug: raw['broker_slug'], platform_broker_slug: raw['platform_broker_slug'], seq: raw['seq'],
+        data = named(raw, 'position')
+        PositionUpdate.new(**envelope(endpoint, raw), seq: raw['seq'],
                            symbol: data['symbol'], asset_class: data['asset_class'], side: data['side'], quantity: data['quantity'],
                            closed: data['closed'], average_entry_price: data['average_entry_price'], raw: raw)
       end
 
       def snapshot(endpoint, raw)
-        items = Array(raw['data']).map { |item| raw['stream'] == 'orders' ? model(item) : item }
-        Snapshot.new(endpoint: endpoint, ts: raw['ts'], subscription_id: raw['subscription_id'], connection_account_id: raw['connection_account_id'],
-                     mode: raw['mode'], broker_slug: raw['broker_slug'], platform_broker_slug: raw['platform_broker_slug'], stream: raw['stream'],
-                     seq: raw['seq'], as_of: raw['as_of'], reason: raw['reason'], part: raw['part'], parts: raw['parts'], items: items, raw: raw)
+        data = raw['data'].is_a?(Hash) ? raw['data'] : {}
+        items = Array(data[raw['channel']]).map { |item| raw['channel'] == 'orders' ? model(item) : item }
+        Snapshot.new(**envelope(endpoint, raw), seq: raw['seq'], as_of: raw['as_of'], reason: raw['reason'], part: raw['part'], parts: raw['parts'],
+                     items: items, raw: raw)
       end
 
-      def account_status(endpoint, raw)
-        AccountStatus.new(endpoint: endpoint, ts: raw['ts'], connection_account_id: raw['connection_account_id'], mode: raw['mode'],
-                          broker_slug: raw['broker_slug'], platform_broker_slug: raw['platform_broker_slug'], channel: raw['channel'],
-                          state: raw['state'], reason: raw['reason'], since: raw['since'], raw: raw)
-      end
-
-      def source_status(endpoint, raw)
-        SourceStatus.new(endpoint: endpoint, ts: raw['ts'], source: raw['source'], channel: raw['channel'], state: raw['state'],
-                         reason: raw['reason'], since: raw['since'], raw: raw)
+      def status(endpoint, raw)
+        data = named(raw, 'status')
+        StatusUpdate.new(**envelope(endpoint, raw), state: data['state'], reason: data['reason'], since: data['since'], raw: raw)
       end
 
       def access_changed(endpoint, raw)
-        AccessChanged.new(endpoint: endpoint, ts: raw['ts'], added: raw['added'] || [], removed: raw['removed'] || [], grant_version: raw['grant_version'], raw: raw)
+        data = named(raw, 'access')
+        AccessChanged.new(**envelope(endpoint, raw), context: context(raw), added: data['added'] || [], removed: data['removed'] || [],
+                          grant_version: data['grant_version'], raw: raw)
       end
 
       def app_event(endpoint, raw)
-        AppEvent.new(endpoint: endpoint, ts: raw['ts'], subscriptions: raw['subscriptions'] || [], type: raw['type'], stream: raw['stream'],
-                     event: raw['event'], event_id: raw['event_id'], account_id: raw['account_id'], occurred_at: time(raw['occurred_at']),
+        AppEvent.new(**envelope(endpoint, raw), type: raw['type'], event_id: raw['event_id'], signal: members(StreamSignal, raw['data']['signal']),
+                     trade: members(StreamTrade, raw['data']['trade']), analytics: members(StreamAnalytics, raw['data']['analytics']),
                      data: raw['data'], raw: raw)
+      end
+
+      def unknown(endpoint, raw)
+        Unknown.new(**envelope(endpoint, raw), type: raw['type'], subscriptions: raw['subscriptions'], context: context(raw), data: raw['data'], raw: raw)
       end
 
       def error(endpoint, raw)
@@ -196,6 +224,26 @@ module TradersPost
 
       def goodbye(endpoint, raw)
         Goodbye.new(endpoint: endpoint, ts: raw['ts'], reason: raw['reason'], reconnect_after_ms: raw['reconnect_after_ms'], raw: raw)
+      end
+
+      # What every event has.
+      def envelope(endpoint, raw)
+        { endpoint: endpoint, ts: raw['ts'], subscriptions: raw['subscriptions'] || [], context: context(raw) || StreamContext.new,
+          channel: raw['channel'], event: raw['event'], occurred_at: time(raw['occurred_at']) }
+      end
+
+      # Whose the event is; nil when it names nobody.
+      def context(raw) = members(StreamContext, raw['context'])
+
+      # A `struct` of the members `object` has of it; nil when it is not a Hash.
+      def members(struct, object)
+        struct.new(**struct.members.to_h { |name| [name, object[name.to_s]] }) if object.is_a?(Hash)
+      end
+
+      # The object `name` of the `data` of an event; empty when there is none.
+      def named(raw, name)
+        object = raw['data'][name] if raw['data'].is_a?(Hash)
+        object.is_a?(Hash) ? object : {}
       end
 
       # A time as REST gives it; nil when there is none or it cannot be read.

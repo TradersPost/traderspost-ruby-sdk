@@ -82,7 +82,7 @@ module TradersPost
     # Whether the broker answers a modify with a new order id, so later reads and cancels use the new one.
     attr_accessor :modify_returns_new_order_id
 
-    # Whether the broker reports the cash of an account. When this and `supports_account_buying_power` are both false, `GET /v1/connection-accounts/{id}/broker-account` is refused with `broker_account_not_reported`; when only this is false, its `cash` is null.
+    # Whether the broker reports the cash of an account. When false, `cash` of `GET /v1/connection-accounts/{id}/broker-account` is null.
     attr_accessor :supports_account_cash_balance
 
     # Whether the broker reports the buying power of an account. When false, `buying_power` of `GET /v1/connection-accounts/{id}/broker-account` is null.
@@ -103,7 +103,7 @@ module TradersPost
     # Whether the broker can close every position of an account at once, which a call with no filter does. When false, `DELETE /v1/connection-accounts/{id}/positions` is refused with `too_many_positions` when it matches more than 5 positions.
     attr_accessor :supports_bulk_close_positions
 
-    # Whether the broker streams quotes. It is a setting of the broker, the same for every asset class. False for TradersPost Paper, which has no quotes of its own: its accounts stream those of a market data source. The `channels` of a streaming session say what one account streams.
+    # Whether the broker streams quotes. It is a setting of the broker, the same for every asset class. When false, its accounts still stream quotes: those of a market data source for TradersPost Paper, and TradersPost's own market data for any other broker. The `channels` of a streaming session say what one account streams.
     attr_accessor :supports_live_quotes
 
     # Whether the broker streams the order updates of an account. It can differ by mode: the `channels` of a streaming session say what one account streams.
@@ -238,7 +238,7 @@ module TradersPost
     # The asset classes `GET /v1/connection-accounts/{id}/bars` has candlesticks of at the broker. For any other it is refused with `bars_not_available`. For TradersPost Paper these are the ones of TradersPost's market data: an account with a market data source of its own has those of that source.
     attr_accessor :historical_bar_asset_classes
 
-    # The asset classes the broker streams candlesticks of, in the modes it streams real-time quotes in. Empty for TradersPost Paper, whose accounts stream those of a market data source. The `channels` of a streaming session say whether one account streams `bars`.
+    # The asset classes the broker streams candlesticks of, in the modes it streams real-time quotes in. Empty for TradersPost Paper, whose accounts stream those of a market data source, and for a broker that streams no quotes, whose accounts stream those of TradersPost's own market data. The `channels` of a streaming session say whether one account streams `bars`.
     attr_accessor :live_bar_asset_classes
 
     # Attribute mapping from ruby-style variable name to JSON key.

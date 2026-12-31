@@ -21,7 +21,7 @@ begin
     when TradersPost::Stream::AppEvent
       next unless seen.add?(event.event_id)
 
-      puts "#{event.type} #{event.event} #{event.data['id']}"
+      puts "#{event.type} #{event.event} #{event.data.dig(event.type, 'id')}"
     when TradersPost::Stream::Notice
       warn "#{event.endpoint}: #{event.message}"
     end

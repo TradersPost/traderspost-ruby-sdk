@@ -8,7 +8,7 @@ read and change your account, strategies, subscriptions, orders and positions fr
 | Package | gem `traderspost` (`require 'traderspost'`) |
 | Requires | Ruby 3.1 or newer |
 | API | `https://api.traderspost.io`, version 1 (`/v1`) |
-| Status | **Preview.** Version 0.6.0 is published to RubyGems. |
+| Status | **Preview.** Version 0.7.0 is published to RubyGems. |
 
 ## Install
 
@@ -242,7 +242,7 @@ end
 
 ## The client
 
-`TradersPost::Client.new(token)` is the entry point. It has one reader per group of the API (`account`, `brokers`, `connection_accounts`, `connections`, `options`, `orders`, `positions`, `quotes`, `signals`, `strategies`, `streaming`, `subscriptions`, `tickers` and `trades`) with one method per operation, named for what it does: the name the `tp` command line gives the operation.
+`TradersPost::Client.new(token)` is the entry point. It has one reader per group of the API (`account`, `brokers`, `connection_accounts`, `connections`, `market`, `options`, `orders`, `positions`, `quotes`, `signals`, `stocks`, `strategies`, `streaming`, `subscriptions`, `tickers` and `trades`) with one method per operation, named for what it does: the name the `tp` command line gives the operation.
 
 Options are keyword arguments (a keyword a method does not have is an error, see [Errors](#errors)):
 
@@ -555,6 +555,16 @@ connects each socket with its ticket, subscribes, and opens only the sockets you
 orders and positions the trading endpoint, app events the events endpoint. A plan allows a few connections for each endpoint (the `limits` of the session say how many), and
 a newer connection beyond that closes the oldest with `4409`.
 
+### Events
+
+Whatever the server tells you about something is an **event**, and every event has the same fields: `type`, `ts`, `subscriptions` (which of
+yours it is for), `context` (whose it is: a connection account, a market data `source` or your TradersPost `account_id`), `channel`, `event`
+(what happened), `occurred_at` (when, as its source says) and `data`. A field that does not apply is null. `data` holds named objects:
+an order event has `order` and `fill`, a position event `position`, and so on.
+
+The server may add new types of event, new values and new fields at any time. The SDK hands you an event of a type it does not know with all of
+these fields readable, and never fails on a value or a field it does not know: ignore what you have no use for.
+
 `client.stream` follows quotes, bars, orders and positions in real time. It needs one extra gem, `websocket-driver`, which the REST client does not use: add `gem 'websocket-driver', '~> 0.7'` to your `Gemfile` (see [Install](#install)). Without it, `client.stream` raises `TradersPost::StreamDependencyError`, whose message names that line.
 
 Quotes:
@@ -603,7 +613,7 @@ begin
   stream.each do |event|
     case event
     when TradersPost::Stream::Snapshot
-      puts "snapshot of #{event.stream} with #{event.items.size} items"
+      puts "snapshot of #{event.channel} with #{event.items.size} items"
     when TradersPost::Stream::OrderUpdate
       puts "order #{event.order&.id} #{event.event} #{event.order&.symbol} #{event.order&.filled_quantity}"
     when TradersPost::Stream::PositionUpdate
@@ -644,7 +654,7 @@ begin
     when TradersPost::Stream::AppEvent
       next unless seen.add?(event.event_id)
 
-      puts "#{event.type} #{event.event} #{event.data['id']}"
+      puts "#{event.type} #{event.event} #{event.data.dig(event.type, 'id')}"
     when TradersPost::Stream::Notice
       warn "#{event.endpoint}: #{event.message}"
     end
@@ -656,13 +666,26 @@ end
 
 `market:` takes symbols to quote (or `{ symbols:, channels:, sources:, accounts:, min_interval_ms:, timeframe:, session: }`; `channels:` is `%w[quotes]`, the default, `%w[bars]` or both, and bars need a `timeframe:`; `accounts:` is `'all'` or connection account ids; `symbols:` is always required, `sources:` or not) and opens the market endpoint; `trading: true` (or `{ channels:, accounts:, asset_classes:, events: }`) opens the trading endpoint for orders and positions; `app_events: true` (or `{ channels: }`, by default `signals` and `trades`) opens the events endpoint. Ask for one or more.
 
-`each` yields one struct per message: `Hello`, `Subscribed`, `Quote`, `Bar`, `OrderUpdate`, `PositionUpdate`, `Snapshot`, `AccountStatus`, `SourceStatus`, `AccessChanged`, `AppEvent`, `ErrorMessage`, `Goodbye` and the rest, all in `TradersPost::Stream`. Decimals are strings, as in REST. Each has `endpoint` (`:market`, `:trading` or `:events`) and `raw`, the message as a Hash, so a field the gem does not know yet is still there. A message type the gem does not know arrives as `Unknown`, never as an error. `Notice` and `Closed` tell you what the client did. Without a block, `each` returns an `Enumerator`. The stream runs on one thread for each endpoint.
+`each` yields one struct per message: `Hello`, `Subscribed`, `Quote`, `Bar`, `OrderUpdate`, `PositionUpdate`, `Snapshot`, `StatusUpdate`, `AccessChanged`, `AppEvent`, `ErrorMessage`, `Goodbye` and the rest, all in `TradersPost::Stream`. Decimals are strings, as in REST. Each has `endpoint` (`:market`, `:trading` or `:events`) and `raw`, the message as a Hash, so a field the gem does not know yet is still there. A message type the gem does not know arrives as `Unknown`, never as an error: when it is an event, its envelope and its `data` (a Hash) are read too. `Notice` and `Closed` tell you what the client did. Without a block, `each` returns an `Enumerator`. The stream runs on one thread for each endpoint.
+
+`Quote`, `Bar`, `OrderUpdate`, `PositionUpdate`, `Snapshot`, `StatusUpdate`, `AppEvent` and `AccessChanged` share an envelope: `subscriptions`, `context`, `channel`, `event`
+(what happened, `nil` for a quote, a bar, a position, a snapshot and a status) and `occurred_at` (a `Time`, `nil` when the source does not say when; `ts` is when TradersPost sent the message). `context` is a
+`TradersPost::Stream::StreamContext` that says whose the event is: `connection_account_id`, `mode`, `broker_slug` and `platform_broker_slug` for a broker account,
+`source` for one of TradersPost's market data feeds, or `account_id` for your TradersPost account (app events), the others being `nil`. `AccessChanged` is about
+the whole connection: its `subscriptions` are empty and its `context` is `nil`; read its `added`, `removed` and `grant_version`.
+
+A `StatusUpdate` tells how the connection behind a channel stands, for whoever its `context` names: `state` (`open`, `connecting`, `reconnecting`, `closed`), `reason`
+(`nil` while `open` and when none is known) and `since`. One whose context has an `account_id` is about the app events themselves: while its `state` is
+`reconnecting` events are missed and not sent later, so read what you need from REST.
+
+An `AppEvent` has `type`, `event_id` and what it is about, as ids to read it with: `signal` (`id`, `webhook_id`), `trade` (`id`, `subscription_id`, `strategy_id`,
+`status`) or `analytics` (`id` of the account), the others being `nil`. For a type added later read `event.data[event.type]`.
 
 **A streamed order is the REST `Order`.** An `order` message carries the complete order in the shape `GET /v1/connection-accounts/{id}/orders/{order_id}`
 answers, so `OrderUpdate#order` is a `TradersPost::Order`, the very model `client.orders.get` returns: the same members (`quantity`, `filled_quantity`,
 `limit_price`, `average_fill_price`, `status`, `legs` ...), with decimals as strings, and a `nil` member the broker did not report. Keep one code path for both.
-`OrderUpdate#event` is what happened (`created`, `updated`, `partially_filled`, `filled`, `canceled`, `rejected`, `expired`, `replaced`), `#fill` the execution of a fill (`execution_id`, `quantity`, `price`),
-and `#seq` rises by one per account and stream, so a gap in it means a missed message. `Snapshot#items` are `TradersPost::Order`s for the `orders` stream
+`OrderUpdate#event` is what happened (`created`, `updated`, `partially_filled`, `filled`, `canceled`, `rejected`, `expired`, `replaced`), `#fill` the execution that caused it (a Hash with `execution_id`, `quantity` and `price`, `nil` when nothing filled),
+and `#seq` rises by one per account and channel, so a gap in it means a missed message. `Snapshot#items` are `TradersPost::Order`s for the `orders` channel
 and Hashes for `positions`. [Streaming](https://docs.traderspost.io/docs/developer-resources/public-api-streaming#example-frames) shows each frame with its Ruby object.
 
 ### Subscriptions
@@ -689,8 +712,7 @@ Change what you follow while it runs: `stream.subscribe(:market, %w[TSLA])` (or 
 
 The events endpoint tells you what happens on your account: `signals` as they are received and `trades` as they are done.
 Name the `analytics` channel to hear when your saved Analytics results change. The token needs `stream:events`, which is not among the scopes an OAuth sign-in asks for by default: ask for it. An event names what happened (`type`,
-`event`) and carries the ids to read it with in `data`. New kinds of event and new `event` values are added over time, so pass through or
-ignore what you do not know.
+`event`), and `data` carries the ids to read it with, under the event's `type` (`data.trade`).
 
 There is no `seq`, snapshot or replay. An event that happens while you are not connected is not sent later: after every connect and
 reconnect, read what you need from the REST API. Now and then an event arrives twice: drop a repeat by its `event_id`.
@@ -709,10 +731,16 @@ carries orders and positions) is never retried: the stream ends at once, without
 trading endpoint. A token with only `stream:trading` and no account that streams orders or positions has no session at all: the API
 answers `422` `no_streamable_accounts`.
 
+### Accounts whose broker streams no quotes
+
+An account whose broker streams no quotes (Tradovate, for example) has the channels `quotes` and `bars` too. They carry TradersPost's own
+market data, tagged with the account's id, and the `source` inside each quote is `traderspost`. There are no bars of futures
+yet. Read the history of its bars from the market data source `traderspost`, not from the account.
+
 ### Live bars
 
 A chart needs the bars there are and the ones that come. Read the first with a `list` of the bars resource, stream the second, and take both
-from the same account or source: the bars of two sources differ.
+from the same account or source: the bars of two sources differ. An account whose broker streams no quotes is the exception above.
 
 ```ruby
 account = 'connection-account-id'
@@ -738,10 +766,10 @@ A bar arrives as a `TradersPost::Stream::Bar`: it has the readers of the `Trader
 - `volume` is null where the source counts none (forex), and can be while a bar is forming.
 - To leave no hole, subscribe first and hold what arrives, then read the history, then merge by `time` and let the live bar win. Do the same
   after a reconnect, from your last closed bar: missed bars are not sent again.
-- The connection to the broker or the feed can drop while yours stays up. Then no reconnect tells you: an `account.status` (or
-  `source.status`) for the channel `bars` says `reconnecting`, and later `open`. Read the history again when it is `open` again.
+- The connection to the broker or the feed can drop while yours stays up. Then no reconnect tells you: a `status`
+  event for the channel `bars` says `reconnecting`, and later `open`. Read the history again when it is `open` again.
 
-`client.stream(market: { symbols: %w[AAPL], accounts: 'all' })` delivers quotes tagged with the Paper account's id (name its `connection_account_id` instead of `'all'` to follow just that account). `sources` name TradersPost's own feeds (`massive`, `traderspost`) and need no account at all, for example `client.stream(market: { symbols: %w[AAPL], sources: %w[massive] })`.
+`client.stream(market: { symbols: %w[AAPL], accounts: 'all' })` delivers quotes whose `context.connection_account_id` is the Paper account's id (name its `connection_account_id` instead of `'all'` to follow just that account). `sources` name TradersPost's own feeds (`massive`, `traderspost`) and need no account at all, for example `client.stream(market: { symbols: %w[AAPL], sources: %w[massive] })`.
 
 Asking for `trading:` on a session without a trading endpoint (no `stream:trading` scope, or no account that carries orders and positions) raises `TradersPost::ConfigurationError` from `each`, naming the cause, and ends the whole stream, a `market:` socket in it included. A token with `stream:trading` only and nothing that streams orders or positions gets `422 no_streamable_accounts`. Poll `orders.list` and `positions.list` for a Paper account.
 
@@ -895,7 +923,7 @@ To test against the real API, use a paper account and a token made with the **Pa
 ## Versioning
 
 The SDK follows [semantic versioning](https://semver.org): a patch release never changes the API. While it is in preview (`0.x`) a
-minor version may change the API, so pin the minor version you use; every release is listed in the releases of the repository. Pin it in your Gemfile: `gem 'traderspost', '~> 0.6.0'`.
+minor version may change the API, so pin the minor version you use; every release is listed in the releases of the repository. Pin it in your Gemfile: `gem 'traderspost', '~> 0.7.0'`.
 
 The API it talks to is served under `/v1` and is **pre-stable** while its version starts with `0`: a new version of the API can break
 a client, and a new SDK version follows it. A new member in an answer and a new value of an enumeration are never breaking changes: the

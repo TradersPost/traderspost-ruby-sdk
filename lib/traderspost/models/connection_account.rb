@@ -55,6 +55,9 @@ module TradersPost
     # The slug of the platform that powers the broker, such as projectx for the prop firm topstep. The same as `broker_slug` when no platform powers it.
     attr_accessor :platform_broker_slug
 
+    # The address of the broker's logo, an SVG image. Null when TradersPost has none. The logo is a trademark of the broker: use it only to show which broker is meant.
+    attr_accessor :logo_url
+
     # Attribute mapping from ruby-style variable name to JSON key.
     def self.attribute_map
       {
@@ -70,7 +73,8 @@ module TradersPost
         :'broker_id' => :'broker_id',
         :'broker' => :'broker',
         :'broker_slug' => :'broker_slug',
-        :'platform_broker_slug' => :'platform_broker_slug'
+        :'platform_broker_slug' => :'platform_broker_slug',
+        :'logo_url' => :'logo_url'
       }
     end
 
@@ -99,7 +103,8 @@ module TradersPost
         :'broker_id' => :'String',
         :'broker' => :'String',
         :'broker_slug' => :'String',
-        :'platform_broker_slug' => :'String'
+        :'platform_broker_slug' => :'String',
+        :'logo_url' => :'String'
       }
     end
 
@@ -107,6 +112,7 @@ module TradersPost
     def self.openapi_nullable
       Set.new([
         :'entry_lock_until',
+        :'logo_url'
       ])
     end
 
@@ -213,6 +219,12 @@ module TradersPost
       else
         self.platform_broker_slug = nil
       end
+
+      if attributes.key?(:'logo_url')
+        self.logo_url = attributes[:'logo_url']
+      else
+        self.logo_url = nil
+      end
     end
 
     # Checks equality by comparing each attribute.
@@ -232,7 +244,8 @@ module TradersPost
           broker_id == o.broker_id &&
           broker == o.broker &&
           broker_slug == o.broker_slug &&
-          platform_broker_slug == o.platform_broker_slug
+          platform_broker_slug == o.platform_broker_slug &&
+          logo_url == o.logo_url
     end
 
     # @see the `==` method
@@ -244,7 +257,7 @@ module TradersPost
     # Calculates hash code according to all attributes.
     # @return [Integer] Hash code
     def hash
-      [id, mode, name, enabled, broker_account_id, display_account_id, entry_locked, entry_lock_until, connection_id, broker_id, broker, broker_slug, platform_broker_slug].hash
+      [id, mode, name, enabled, broker_account_id, display_account_id, entry_locked, entry_lock_until, connection_id, broker_id, broker, broker_slug, platform_broker_slug, logo_url].hash
     end
 
     # Builds the object from hash
