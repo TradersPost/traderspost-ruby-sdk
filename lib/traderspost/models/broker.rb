@@ -40,6 +40,9 @@ module TradersPost
     # The asset classes the broker can trade.
     attr_accessor :asset_classes
 
+    # The address of the broker's logo, an SVG image. Null when TradersPost has none. The logo is a trademark of the broker: use it only to show which broker is meant.
+    attr_accessor :logo_url
+
     # Attribute mapping from ruby-style variable name to JSON key.
     def self.attribute_map
       {
@@ -50,7 +53,8 @@ module TradersPost
         :'supports_oauth' => :'supports_oauth',
         :'modes' => :'modes',
         :'powered_by' => :'powered_by',
-        :'asset_classes' => :'asset_classes'
+        :'asset_classes' => :'asset_classes',
+        :'logo_url' => :'logo_url'
       }
     end
 
@@ -74,13 +78,15 @@ module TradersPost
         :'supports_oauth' => :'Boolean',
         :'modes' => :'Array<TradingMode>',
         :'powered_by' => :'Array<String>',
-        :'asset_classes' => :'Array<AssetClass>'
+        :'asset_classes' => :'Array<AssetClass>',
+        :'logo_url' => :'String'
       }
     end
 
     # List of attributes with nullable: true
     def self.openapi_nullable
       Set.new([
+        :'logo_url'
       ])
     end
 
@@ -166,6 +172,12 @@ module TradersPost
       else
         self.asset_classes = nil
       end
+
+      if attributes.key?(:'logo_url')
+        self.logo_url = attributes[:'logo_url']
+      else
+        self.logo_url = nil
+      end
     end
 
     # Checks equality by comparing each attribute.
@@ -180,7 +192,8 @@ module TradersPost
           supports_oauth == o.supports_oauth &&
           modes == o.modes &&
           powered_by == o.powered_by &&
-          asset_classes == o.asset_classes
+          asset_classes == o.asset_classes &&
+          logo_url == o.logo_url
     end
 
     # @see the `==` method
@@ -192,7 +205,7 @@ module TradersPost
     # Calculates hash code according to all attributes.
     # @return [Integer] Hash code
     def hash
-      [id, slug, name, is_prop_firm, supports_oauth, modes, powered_by, asset_classes].hash
+      [id, slug, name, is_prop_firm, supports_oauth, modes, powered_by, asset_classes, logo_url].hash
     end
 
     # Builds the object from hash

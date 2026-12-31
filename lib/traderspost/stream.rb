@@ -69,7 +69,7 @@ module TradersPost
   # App events (`app_events: true`, such as signals and trades; scope `stream:events`) arrive as {AppEvent}. They are not replayed: read what
   # happened while disconnected from the REST API, and drop a repeat by its `event_id`.
   #
-  # A message this version does not know arrives as {Unknown} with its `raw` hash; a field it does not know is in `raw`.
+  # A message this version does not know arrives as {Unknown}, with the envelope of an event and its `raw` hash; a field it does not know is in `raw`.
   #
   # Close codes: `4400` and `4403` raise {StreamClosedError} from `each`, and `4409` (replaced by a newer connection) raises its subclass
   # {StreamReplacedError} (pass `reconnect_replaced: true` to reconnect instead); both end every endpoint. `4410` (idle) reconnects

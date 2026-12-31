@@ -17,6 +17,7 @@ module TradersPost
   class TokenScope
     READ_ACCOUNT = "read:account".freeze
     READ_TRADING = "read:trading".freeze
+    READ_ANALYTICS = "read:analytics".freeze
     WRITE_CONFIG = "write:config".freeze
     WRITE_TRADING_PAPER = "write:trading:paper".freeze
     WRITE_TRADING_LIVE = "write:trading:live".freeze
@@ -25,7 +26,7 @@ module TradersPost
     STREAM_EVENTS = "stream:events".freeze
 
     def self.all_vars
-      @all_vars ||= [READ_ACCOUNT, READ_TRADING, WRITE_CONFIG, WRITE_TRADING_PAPER, WRITE_TRADING_LIVE, STREAM_MARKET, STREAM_TRADING, STREAM_EVENTS].freeze
+      @all_vars ||= [READ_ACCOUNT, READ_TRADING, READ_ANALYTICS, WRITE_CONFIG, WRITE_TRADING_PAPER, WRITE_TRADING_LIVE, STREAM_MARKET, STREAM_TRADING, STREAM_EVENTS].freeze
     end
 
     # Builds the enum from string

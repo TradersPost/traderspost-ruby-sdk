@@ -13,7 +13,7 @@ begin
   stream.each do |event|
     case event
     when TradersPost::Stream::Snapshot
-      puts "snapshot of #{event.stream} with #{event.items.size} items"
+      puts "snapshot of #{event.channel} with #{event.items.size} items"
     when TradersPost::Stream::OrderUpdate
       puts "order #{event.order&.id} #{event.event} #{event.order&.symbol} #{event.order&.filled_quantity}"
     when TradersPost::Stream::PositionUpdate

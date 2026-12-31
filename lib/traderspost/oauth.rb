@@ -11,6 +11,8 @@ module TradersPost
   module Scope
     READ_ACCOUNT = 'read:account'
     READ_TRADING = 'read:trading'
+    # The results of the Analytics page. Not in {defaults}: ask for it, as a server without it refuses the whole sign-in.
+    READ_ANALYTICS = 'read:analytics'
     WRITE_CONFIG = 'write:config'
     WRITE_TRADING_PAPER = 'write:trading:paper'
     WRITE_TRADING_LIVE = 'write:trading:live'
@@ -20,10 +22,10 @@ module TradersPost
     STREAM_EVENTS = 'stream:events'
 
     # Every scope of the API.
-    ALL = [READ_ACCOUNT, READ_TRADING, WRITE_CONFIG, WRITE_TRADING_PAPER, WRITE_TRADING_LIVE, STREAM_MARKET, STREAM_TRADING, STREAM_EVENTS].freeze
+    ALL = [READ_ACCOUNT, READ_TRADING, READ_ANALYTICS, WRITE_CONFIG, WRITE_TRADING_PAPER, WRITE_TRADING_LIVE, STREAM_MARKET, STREAM_TRADING, STREAM_EVENTS].freeze
 
-    # The scopes to ask for when the app has no reason to ask for more: everything except trading with real money and app events, which an app asks for on
-    # purpose with {WRITE_TRADING_LIVE} and {STREAM_EVENTS}.
+    # The scopes to ask for when the app has no reason to ask for more: everything except trading with real money, trading analytics and app events,
+    # which an app asks for on purpose with {WRITE_TRADING_LIVE}, {READ_ANALYTICS} and {STREAM_EVENTS}.
     # @return [Array<String>]
     def self.defaults
       [READ_ACCOUNT, READ_TRADING, WRITE_CONFIG, WRITE_TRADING_PAPER, STREAM_MARKET, STREAM_TRADING]

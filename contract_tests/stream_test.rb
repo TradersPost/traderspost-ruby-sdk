@@ -215,9 +215,9 @@ class FakeGateway
   end
 
   def quote(index, paper: false)
-    source = paper ? PAPER_ACCOUNT.slice(:connection_account_id, :mode, :broker_slug, :platform_broker_slug) : { connection_account_id: 'acc', mode: 'paper', broker_slug: 'alpaca', platform_broker_slug: 'alpaca' }
-    { type: 'quote', subscriptions: ['sub1'], source: source,
-      data: { symbol: 'AAPL', asset_class: 'us_equity', bid: '189.10', ask: '189.12', last: "189.1#{index % 10}", mark: nil, quoted_at: nil, status: 'realtime', source: nil } }
+    context = paper ? PAPER_ACCOUNT.slice(:connection_account_id, :mode, :broker_slug, :platform_broker_slug) : { connection_account_id: 'acc', mode: 'paper', broker_slug: 'alpaca', platform_broker_slug: 'alpaca' }
+    { type: 'quote', subscriptions: ['sub1'], context: context, channel: 'quotes', event: nil, occurred_at: nil,
+      data: { quote: { symbol: 'AAPL', asset_class: 'us_equity', bid: '189.10', ask: '189.12', last: "189.1#{index % 10}", mark: nil, quoted_at: nil, status: 'realtime', source: nil } } }
   end
 
   def send_json(driver, state, hash)
@@ -346,8 +346,8 @@ class StreamTest < Minitest::Test
     assert_equal '189.10', quote.bid
     assert_equal '189.12', quote.ask
     assert_nil quote.mark
-    assert_equal 'alpaca', quote.source['broker_slug']
-    assert_equal 'AAPL', quote.raw['data']['symbol']
+    assert_equal 'alpaca', quote.context.broker_slug
+    assert_equal 'AAPL', quote.raw['data']['quote']['symbol']
   end
 
   def test_an_unknown_message_type_is_surfaced_with_its_raw_json_and_the_stream_goes_on
@@ -360,8 +360,8 @@ class StreamTest < Minitest::Test
   end
 
   def test_a_quote_carries_its_instrument_values_and_account_conversion_or_nil
-    full = { 'type' => 'quote', 'ts' => '2027-01-01T00:00:00Z', 'subscriptions' => ['sub_1'], 'source' => { 'source' => 'massive' }, 'data' => { 'symbol' => 'EUR/USD', 'asset_class' => 'forex', 'bid' => '1.0801', 'ask' => '1.0803', 'last' => '1.0802', 'mark' => nil, 'quoted_at' => nil, 'status' => 'realtime', 'source' => 'oanda', 'point_value' => '21', 'min_move' => '0.00001', 'base_min_move' => '0.5', 'account_conversion' => { 'position_value' => '1.11', 'gain' => '2.22', 'loss' => '3.33' } } }
-    none = { 'type' => 'quote', 'ts' => '2027-01-01T00:00:00Z', 'subscriptions' => ['sub_1'], 'source' => { 'source' => 'massive' }, 'data' => { 'symbol' => 'EUR/USD', 'asset_class' => 'forex', 'bid' => '1.0801', 'ask' => '1.0803', 'last' => '1.0802', 'mark' => nil, 'quoted_at' => nil, 'status' => 'realtime', 'source' => 'oanda', 'point_value' => nil, 'min_move' => nil, 'base_min_move' => nil, 'account_conversion' => nil } }
+    full = { 'type' => 'quote', 'ts' => '2027-01-01T00:00:00Z', 'subscriptions' => ['sub_1'], 'context' => { 'source' => 'massive' }, 'channel' => 'quotes', 'event' => nil, 'occurred_at' => nil, 'data' => { 'quote' => { 'symbol' => 'EUR/USD', 'asset_class' => 'forex', 'bid' => '1.0801', 'ask' => '1.0803', 'last' => '1.0802', 'mark' => nil, 'quoted_at' => nil, 'status' => 'realtime', 'source' => 'oanda', 'point_value' => '21', 'min_move' => '0.00001', 'base_min_move' => '0.5', 'account_conversion' => { 'position_value' => '1.11', 'gain' => '2.22', 'loss' => '3.33' } } } }
+    none = { 'type' => 'quote', 'ts' => '2027-01-01T00:00:00Z', 'subscriptions' => ['sub_1'], 'context' => { 'source' => 'massive' }, 'channel' => 'quotes', 'event' => nil, 'occurred_at' => nil, 'data' => { 'quote' => { 'symbol' => 'EUR/USD', 'asset_class' => 'forex', 'bid' => '1.0801', 'ask' => '1.0803', 'last' => '1.0802', 'mark' => nil, 'quoted_at' => nil, 'status' => 'realtime', 'source' => 'oanda', 'point_value' => nil, 'min_move' => nil, 'base_min_move' => nil, 'account_conversion' => nil } } }
 
     quote = Stream::Parser.parse(:market, JSON.generate(full))
     assert_equal %w[21 0.00001 0.5], [quote.point_value, quote.min_move, quote.base_min_move]
@@ -371,9 +371,9 @@ class StreamTest < Minitest::Test
   end
 
   def bar(close: '1.0802', closed: false, **data)
-    { type: 'bar', ts: '2026-01-02T15:04:06Z', subscriptions: ['sub_1'], source: { source: 'massive' },
-      data: { symbol: 'EUR/USD', timeframe: '1m', session: 'continuous', time: '2026-01-02T15:04:00Z', open: '1.0801', high: '1.0804', low: '1.0800',
-              close: close, volume: nil, closed: closed }.merge(data) }
+    { type: 'bar', ts: '2026-01-02T15:04:06Z', subscriptions: ['sub_1'], context: { source: 'massive' }, channel: 'bars', event: nil, occurred_at: nil,
+      data: { bar: { symbol: 'EUR/USD', timeframe: '1m', session: 'continuous', time: '2026-01-02T15:04:00Z', open: '1.0801', high: '1.0804', low: '1.0800',
+                     close: close, volume: nil, closed: closed }.merge(data) } }
   end
 
   def parsed_bar(**data) = Stream::Parser.parse(:market, JSON.generate(bar(**data)))
@@ -382,9 +382,9 @@ class StreamTest < Minitest::Test
     event = parsed_bar
     assert_instance_of Stream::Bar, event
     assert_equal ['EUR/USD', '1m', 'continuous', false], [event.symbol, event.timeframe, event.session, event.closed]
-    assert_equal [['sub_1'], { 'source' => 'massive' }], [event.subscriptions, event.source]
+    assert_equal [['sub_1'], Stream::StreamContext.new(source: 'massive'), 'bars', nil, nil], [event.subscriptions, event.context, event.channel, event.event, event.occurred_at]
 
-    rest = TradersPost::Bar.build_from_hash(event.raw['data'])
+    rest = TradersPost::Bar.build_from_hash(event.raw['data']['bar'])
     TradersPost::Bar.attribute_map.each_key { |name| assert rest.public_send(name) == event.public_send(name), name.to_s }
     assert_equal Time.utc(2026, 1, 2, 15, 4), event.time
     assert_equal '1.0800', event.low
@@ -397,7 +397,7 @@ class StreamTest < Minitest::Test
   end
 
   def test_a_bar_message_without_a_whole_bar_is_unknown
-    [bar.merge(data: { symbol: 'AAPL' }), bar(time: 'soon'), bar(open: nil), bar(closed: nil), bar.merge(data: nil)].each do |frame|
+    [bar.merge(data: { bar: { symbol: 'AAPL' } }), bar.merge(data: { symbol: 'AAPL' }), bar(time: 'soon'), bar(open: nil), bar(closed: nil), bar.merge(data: nil)].each do |frame|
       event = Stream::Parser.parse(:market, JSON.generate(frame))
       assert_instance_of Stream::Unknown, event, frame.inspect
       assert_equal 'bar', event.type
@@ -434,10 +434,11 @@ class StreamTest < Minitest::Test
     full = { 'symbol' => 'ESZ7', 'asset_class' => 'futures', 'side' => 'long', 'quantity' => '1', 'average_entry_price' => '2', 'unrealized_pl' => '3', 'market_value' => '4', 'current_price' => '5', 'cost_basis' => '6', 'lastday_price' => '7', 'unrealized_intraday_pl' => '8', 'value_currency' => 'CHF', 'point_value' => '9', 'min_move' => '10', 'asset_id' => 'asset-11', 'ticker_id' => 'ticker-12', 'underlying_symbol' => 'ES', 'strike_price' => '13', 'option_type' => 'call', 'expiration_date' => '2027-03-19' }
     new_fields = %w[cost_basis lastday_price unrealized_intraday_pl value_currency point_value min_move asset_id ticker_id unrealized_pl market_value]
     none = full.merge(new_fields.to_h { |key| [key, nil] })
-    frame = { 'type' => 'snapshot', 'ts' => '2027-01-01T00:00:00Z', 'subscription_id' => 'sub_1', 'connection_account_id' => 'acc', 'mode' => 'paper', 'broker_slug' => 'alpaca', 'platform_broker_slug' => 'alpaca', 'stream' => 'positions', 'seq' => 9, 'as_of' => '2027-01-01T00:00:00Z', 'reason' => 'subscribe', 'part' => 1, 'parts' => 1 }.merge('data' => [full, none])
+    frame = { 'type' => 'snapshot', 'ts' => '2027-01-01T00:00:00Z', 'subscriptions' => ['sub_1'], 'context' => BROKER_CONTEXT, 'channel' => 'positions', 'seq' => 9, 'as_of' => '2027-01-01T00:00:00Z', 'reason' => 'subscribe', 'part' => 1, 'parts' => 1 }.merge('data' => { 'positions' => [full, none] })
 
     snapshot = Stream::Parser.parse(:trading, JSON.generate(frame))
     assert_equal full, snapshot.items.first
+    assert_equal [['sub_1'], 'acc', 'positions'], [snapshot.subscriptions, snapshot.context.connection_account_id, snapshot.channel]
     assert_equal new_fields.to_h { |key| [key, nil] }, snapshot.items.last.slice(*new_fields)
   end
 
@@ -447,14 +448,97 @@ class StreamTest < Minitest::Test
     pong = Stream::Parser.parse(:trading, '{"type":"pong","id":"p1","extra":true}')
     assert_equal 'p1', pong.id
     assert_equal true, pong.raw['extra']
-    snapshot = Stream::Parser.parse(:trading, JSON.generate(type: 'snapshot', stream: 'positions', seq: 1, part: 1, parts: 2, data: [{ symbol: 'AAPL', quantity: '-3' }]))
+    snapshot = Stream::Parser.parse(:trading, JSON.generate(type: 'snapshot', channel: 'positions', seq: 1, part: 1, parts: 2, data: { positions: [{ symbol: 'AAPL', quantity: '-3' }] }))
     assert_equal [{ 'symbol' => 'AAPL', 'quantity' => '-3' }], snapshot.items
     assert_equal 2, snapshot.parts
-    position = Stream::Parser.parse(:trading, JSON.generate(type: 'position', seq: 4, data: { symbol: 'ES', side: 'short', quantity: '-1', closed: false }))
+    position = Stream::Parser.parse(:trading, JSON.generate(type: 'position', seq: 4, data: { position: { symbol: 'ES', side: 'short', quantity: '-1', closed: false } }))
     assert_equal '-1', position.quantity
-    order = Stream::Parser.parse(:trading, JSON.generate(type: 'order', seq: 2, event: 'filled', data: { id: 'o1', symbol: 'AAPL' }, fill: { quantity: '1' }))
+    order = Stream::Parser.parse(:trading, JSON.generate(type: 'order', seq: 2, event: 'filled', data: { order: { id: 'o1', symbol: 'AAPL' }, fill: { quantity: '1' } }))
     assert_equal 'filled', order.event
     assert_equal({ 'quantity' => '1' }, order.fill)
+    assert_equal Stream::StreamContext.new, order.context, 'a message without a context has an empty one'
+  end
+
+  BROKER_CONTEXT = { 'connection_account_id' => 'acc', 'mode' => 'paper', 'broker_slug' => 'topstep', 'platform_broker_slug' => 'projectx' }.freeze
+
+  STATUS = { 'state' => 'open', 'reason' => nil, 'since' => '2026-01-02T15:04:05Z' }.freeze
+
+  def test_every_event_has_the_same_envelope_whatever_fields_are_added
+    [
+      [Stream::Quote, 'quote', 'quotes', nil, { 'quote' => { 'symbol' => 'AAPL' } }], [Stream::Bar, 'bar', 'bars', nil, bar[:data]],
+      [Stream::PositionUpdate, 'position', 'positions', nil, { 'position' => { 'symbol' => 'AAPL' } }],
+      [Stream::OrderUpdate, 'order', 'orders', 'created', { 'order' => { 'id' => 'o1' }, 'fill' => nil }],
+      [Stream::OrderUpdate, 'order', 'orders', 'an_event_of_next_year', { 'order' => { 'id' => 'o1' }, 'fill' => nil }],
+      [Stream::Snapshot, 'snapshot', 'orders', nil, { 'orders' => [{ 'id' => 'o1' }] }],
+      [Stream::StatusUpdate, 'status', 'orders', nil, { 'status' => STATUS }], [Stream::StatusUpdate, 'status', 'a_channel_of_next_year', nil, { 'status' => STATUS }]
+    ].each do |struct, type, channel, name, data|
+      frame = { 'type' => type, 'subscriptions' => ['sub_1'], 'context' => BROKER_CONTEXT.merge('later' => 1), 'channel' => channel, 'event' => name, 'occurred_at' => nil,
+                'data' => data.merge('later' => { 'x' => 1 }), 'later' => 1 }
+      event = Stream::Parser.parse(:market, JSON.generate(frame))
+
+      assert_instance_of struct, event
+      assert_equal Stream::StreamContext.new(**BROKER_CONTEXT.transform_keys(&:to_sym)), event.context, type
+      assert_equal [['sub_1'], channel], [event.subscriptions, event.channel], type
+      assert(event.event == name && event.occurred_at.nil?, type)
+
+      dated = Stream::Parser.parse(:market, JSON.generate(frame.merge('occurred_at' => '2026-01-02T15:04:05.482Z')))
+      assert_equal Time.utc(2026, 1, 2, 15, 4, 5, 482_000), dated.occurred_at, type
+    end
+  end
+
+  def test_an_event_of_a_type_the_gem_does_not_know_has_its_envelope
+    frame = { 'type' => 'balance', 'ts' => '2026-01-02T15:04:06Z', 'subscriptions' => ['sub_1'], 'context' => BROKER_CONTEXT, 'channel' => 'balances', 'event' => 'changed',
+              'occurred_at' => '2026-01-02T15:04:05Z', 'data' => { 'balance' => { 'cash' => '10.5' } } }
+    event = Stream::Parser.parse(:trading, JSON.generate(frame))
+
+    assert_instance_of Stream::Unknown, event
+    %w[type ts subscriptions channel event data].each { |field| assert_equal frame[field], event[field], field }
+    assert_equal Stream::StreamContext.new(**BROKER_CONTEXT.transform_keys(&:to_sym)), event.context
+    assert_equal Time.utc(2026, 1, 2, 15, 4, 5), event.occurred_at
+    assert_equal frame, event.raw
+
+    other = Stream::Parser.parse(:trading, '{"type":"future.answer"}')
+    assert_equal [nil], %i[ts subscriptions context channel event occurred_at data].map { |field| other[field] }.uniq
+  end
+
+  def test_an_order_and_a_position_keep_a_value_the_gem_does_not_know
+    order = Stream::Parser.parse(:trading, JSON.generate(type: 'order', data: { order: { id: 'o1', status: 'a_status_of_next_year', later: 1 }, fill: nil }))
+    assert_equal 'a_status_of_next_year', order.order.status
+    position = Stream::Parser.parse(:trading, JSON.generate(type: 'position', data: { position: { symbol: 'ES', side: 'a_side_of_next_year', later: 1 } }))
+    assert_equal 'a_side_of_next_year', position.side
+  end
+
+  def test_an_order_holds_the_order_and_the_fill_of_its_data_and_no_fill_is_nil
+    order = Stream::Parser.parse(:trading, JSON.generate(type: 'order', event: 'created', data: { order: { id: 'o1', symbol: 'AAPL' }, fill: nil }))
+    assert_equal %w[o1 AAPL], [order.order.id, order.order.symbol]
+    assert_nil order.fill
+  end
+
+  def test_a_status_says_how_a_channel_stands_for_whoever_its_context_names
+    [
+      [BROKER_CONTEXT, 'orders', 'reconnecting', 'upstream'], [{ 'source' => 'massive' }, 'quotes', 'open', nil],
+      [{ 'account_id' => 'tp-1' }, 'signals', 'a_state_of_next_year', 'a_reason_of_next_year']
+    ].each do |context, channel, state, reason|
+      status = Stream::Parser.parse(:events, JSON.generate(
+        type: 'status', subscriptions: ['sub_1'], context: context, channel: channel, event: nil, occurred_at: '2026-01-02T15:04:05Z',
+        data: { status: { state: state, reason: reason, since: '2026-01-02T15:04:05Z' } }
+      ))
+      assert_instance_of Stream::StatusUpdate, status
+      assert_equal Stream::StreamContext.new(**context.transform_keys(&:to_sym)), status.context
+      assert_equal [['sub_1'], channel, state, reason, '2026-01-02T15:04:05Z', Time.utc(2026, 1, 2, 15, 4, 5)],
+                   [status.subscriptions, status.channel, status.state, status.reason, status.since, status.occurred_at]
+    end
+  end
+
+  def test_a_change_of_access_is_about_the_whole_connection
+    added = BROKER_CONTEXT
+    removed = { 'connection_account_id' => 'old', 'mode' => 'live', 'reason' => 'revoked' }
+    event = Stream::Parser.parse(:trading, JSON.generate(
+      type: 'access.changed', subscriptions: [], context: nil, channel: nil, event: nil, occurred_at: nil, data: { access: { added: [added], removed: [removed], grant_version: 7 } }
+    ))
+    assert_instance_of Stream::AccessChanged, event
+    assert_equal [[added], [removed], 7, []], [event.added, event.removed, event.grant_version, event.subscriptions]
+    assert_equal [nil], [event.context, event.channel, event.event, event.occurred_at].uniq
   end
 
   def test_a_ping_goes_out_every_interval_and_the_pong_comes_back
@@ -960,7 +1044,8 @@ class StreamTest < Minitest::Test
   def account(id, mode: 'paper') = { connection_account_id: id, mode: mode, broker_slug: 'alpaca', platform_broker_slug: 'alpaca' }
 
   def access_changed(driver, state, removed: [], added: [])
-    @gateway.say(driver, state, type: 'access.changed', added: added, removed: removed.map { |entry| entry.slice(:connection_account_id, :mode).merge(reason: 'revoked') }, grant_version: 2)
+    @gateway.say(driver, state, type: 'access.changed', subscriptions: [], context: nil, channel: nil, event: nil, occurred_at: nil,
+                                data: { access: { added: added, removed: removed.map { |entry| entry.slice(:connection_account_id, :mode).merge(reason: 'revoked') }, grant_version: 2 } })
   end
 
   # What the second connection is sent, when the first one's hello lists `before`, its subscribes are answered and `change` is said,
@@ -1560,8 +1645,8 @@ class StreamTest < Minitest::Test
     assert_equal [1.5, 2.5, 4.5, 8.5, 16.5, 30.5], waits
   end
 
-  def real(type, event = nil, stream = nil)
-    REAL_FRAMES.select { |frame| frame['type'] == type && (event.nil? || frame['event'] == event) && (stream.nil? || frame['stream'] == stream) }
+  def real(type, event = nil, channel = nil)
+    REAL_FRAMES.select { |frame| frame['type'] == type && (event.nil? || frame['event'] == event) && (channel.nil? || frame['channel'] == channel) }
   end
 
   # What a decoded event says, in the words of the shared expectations (the wire's names, the same list in every SDK).
@@ -1570,20 +1655,25 @@ class StreamTest < Minitest::Test
     when Stream::Hello then { 'type' => 'hello', 'heartbeat_interval_ms' => event.heartbeat_interval_ms, 'accounts' => event.accounts.size }
     when Stream::Subscribed then { 'type' => 'subscribed', 'subscription_id' => event.subscription_id }
     when Stream::Snapshot
-      { 'type' => 'snapshot', 'stream' => event.stream, 'seq' => event.seq, 'reason' => event.reason, 'part' => event.part, 'parts' => event.parts,
-        'items' => event.items.size, 'symbol' => event.stream == 'orders' ? event.items.first.symbol : event.items.first['symbol'] }
+      { 'type' => 'snapshot', 'channel' => event.channel, 'seq' => event.seq, 'reason' => event.reason, 'part' => event.part, 'parts' => event.parts,
+        'items' => event.items.size, 'symbol' => event.channel == 'orders' ? event.items.first.symbol : event.items.first['symbol'] }
     when Stream::OrderUpdate
       { 'type' => 'order', 'event' => event.event, 'seq' => event.seq, 'id' => event.order.id, 'status' => event.order.status, 'symbol' => event.order.symbol,
-        'quantity' => event.order.quantity, 'filled_quantity' => event.order.filled_quantity, 'fill_price' => event.fill&.fetch('price') }
+        'quantity' => event.order.quantity, 'filled_quantity' => event.order.filled_quantity, 'fill_price' => event.fill&.fetch('price'),
+        'occurred_at' => event.occurred_at&.utc&.iso8601(3) }
     when Stream::PositionUpdate
       { 'type' => 'position', 'seq' => event.seq, 'symbol' => event.symbol, 'side' => event.side, 'closed' => event.closed, 'quantity' => event.quantity,
         'average_entry_price' => event.average_entry_price }
-    when Stream::Quote then { 'type' => 'quote', 'symbol' => event.symbol, 'bid' => event.bid, 'ask' => event.ask, 'broker_slug' => event.source['broker_slug'] }
+    when Stream::Quote
+      { 'type' => 'quote', 'symbol' => event.symbol, 'bid' => event.bid, 'ask' => event.ask, 'broker_slug' => event.context.broker_slug,
+        'occurred_at' => event.occurred_at&.utc&.iso8601(3) }
     when Stream::Bar
       { 'type' => 'bar', 'symbol' => event.symbol, 'timeframe' => event.timeframe, 'session' => event.session, 'time' => event.time.utc.iso8601,
         'open' => event.open, 'high' => event.high, 'low' => event.low, 'close' => event.close, 'volume' => event.volume, 'closed' => event.closed,
-        'broker_slug' => event.source['broker_slug'] }
-    when Stream::AccountStatus then { 'type' => 'account.status', 'state' => event.state, 'channel' => event.channel }
+        'broker_slug' => event.context.broker_slug }
+    when Stream::StatusUpdate
+      { 'type' => 'status', 'state' => event.state, 'reason' => event.reason, 'channel' => event.channel, 'connection_account_id' => event.context.connection_account_id,
+        'occurred_at' => event.occurred_at&.utc&.iso8601(3) }
     when Stream::ErrorMessage then { 'type' => 'error', 'code' => event.code, 'message' => event.message }
     else flunk "a real frame was read as #{event.class}"
     end
@@ -1620,42 +1710,42 @@ class StreamTest < Minitest::Test
     orders = events.grep(Stream::OrderUpdate)
     assert_equal %w[canceled created filled replaced updated], orders.map(&:event).uniq.sort
     orders.each do |update|
-      assert_instance_of TradersPost::Order, update.order, "the #{update.event} order was not decoded: #{update.raw['data']}"
-      assert_equal update.raw['data']['id'], update.order.id
-      assert_equal update.raw['data']['status'], update.order.status
-      assert_equal update.raw['data']['quantity'], update.order.quantity
-      assert_equal update.raw['data']['filled_quantity'], update.order.filled_quantity
-      assert_equal update.raw['data']['limit_price'].to_s, update.order.limit_price.to_s
+      assert_instance_of TradersPost::Order, update.order, "the #{update.event} order was not decoded: #{update.raw['data']['order']}"
+      assert_equal update.raw['data']['order']['id'], update.order.id
+      assert_equal update.raw['data']['order']['status'], update.order.status
+      assert_equal update.raw['data']['order']['quantity'], update.order.quantity
+      assert_equal update.raw['data']['order']['filled_quantity'], update.order.filled_quantity
+      assert_equal update.raw['data']['order']['limit_price'].to_s, update.order.limit_price.to_s
       assert_instance_of String, update.order.quantity
-      assert_equal 'orders', update.raw['stream']
+      assert_equal 'orders', update.channel
       assert_instance_of Integer, update.seq
-      assert_equal 'alpaca', update.broker_slug
+      assert_equal 'alpaca', update.context.broker_slug
     end
     filled = orders.find { |update| update.event == 'filled' }
-    assert_equal filled.raw['fill'], filled.fill
+    assert_equal filled.raw['data']['fill'], filled.fill
     assert_equal 'filled', filled.order.status
 
     positions = events.grep(Stream::PositionUpdate)
     refute_empty positions
     positions.each do |change|
-      assert_equal change.raw['data']['symbol'], change.symbol
-      assert_equal change.raw['data']['quantity'], change.quantity
-      assert_equal change.raw['data']['closed'], change.closed
-      assert_equal change.raw['data']['side'], change.side
-      assert(change.raw['data']['average_entry_price'] == change.average_entry_price)
+      assert_equal change.raw['data']['position']['symbol'], change.symbol
+      assert_equal change.raw['data']['position']['quantity'], change.quantity
+      assert_equal change.raw['data']['position']['closed'], change.closed
+      assert_equal change.raw['data']['position']['side'], change.side
+      assert(change.raw['data']['position']['average_entry_price'] == change.average_entry_price)
     end
     assert(positions.any? { |change| change.average_entry_price.nil? }, 'the real position change has a null average_entry_price')
 
     snapshots = events.grep(Stream::Snapshot)
-    orders_snapshot = snapshots.find { |snapshot| snapshot.stream == 'orders' }
-    positions_snapshot = snapshots.find { |snapshot| snapshot.stream == 'positions' }
-    assert_equal orders_snapshot.raw['data'].size, orders_snapshot.items.size
+    orders_snapshot = snapshots.find { |snapshot| snapshot.channel == 'orders' }
+    positions_snapshot = snapshots.find { |snapshot| snapshot.channel == 'positions' }
+    assert_equal orders_snapshot.raw['data']['orders'].size, orders_snapshot.items.size
     orders_snapshot.items.each { |item| assert_instance_of TradersPost::Order, item }
-    assert_equal positions_snapshot.raw['data'], positions_snapshot.items
+    assert_equal positions_snapshot.raw['data']['positions'], positions_snapshot.items
     assert_equal 'subscribe', orders_snapshot.reason
 
     quote = events.grep(Stream::Quote).first
-    assert_equal real('quote').first['data']['symbol'], quote.symbol
+    assert_equal real('quote').first['data']['quote']['symbol'], quote.symbol
     assert_instance_of String, quote.bid
     assert_equal :trading, quote.endpoint
   end
@@ -1663,14 +1753,14 @@ class StreamTest < Minitest::Test
   def test_real_frames_replayed_by_the_gateway_reach_the_consumer_typed
     market, = build(%w[real], market: %w[BTC-USD])
     quotes = collect(market) { |_, all| :done if all.grep(Stream::Quote).size >= real('quote').size }.grep(Stream::Quote)
-    assert_equal real('quote').map { |frame| frame['data']['last'] }, quotes.map(&:last)
+    assert_equal real('quote').map { |frame| frame['data']['quote']['last'] }, quotes.map(&:last)
 
     trading, = build(%w[real], market: nil, trading: true)
     events = collect(trading) { |_, all| :done if all.grep(Stream::OrderUpdate).size >= real('order').size && all.grep(Stream::PositionUpdate).size >= real('position').size }
 
     assert_equal real('order').map { |frame| frame['event'] }, events.grep(Stream::OrderUpdate).map(&:event)
     assert(events.grep(Stream::OrderUpdate).all? { |update| update.order.is_a?(TradersPost::Order) })
-    assert_equal real('position').map { |frame| frame['data']['quantity'] }, events.grep(Stream::PositionUpdate).map(&:quantity)
+    assert_equal real('position').map { |frame| frame['data']['position']['quantity'] }, events.grep(Stream::PositionUpdate).map(&:quantity)
     assert_equal 2, events.grep(Stream::Snapshot).size
     assert_empty events.grep(Stream::Unknown)
   end
@@ -1910,8 +2000,8 @@ class StreamTest < Minitest::Test
     assert_equal 'traderspost', account['broker_slug']
     assert_equal({ 'op' => 'subscribe', 'id' => 'm1', 'channels' => ['quotes'], 'symbols' => ['AAPL'], 'accounts' => 'all' }, @gateway.received('subscribe').first.value)
     assert_equal 'AAPL', events.last.symbol
-    assert_equal 'paper-1', events.last.source['connection_account_id']
-    assert_equal 'traderspost', events.last.source['broker_slug']
+    assert_equal 'paper-1', events.last.context.connection_account_id
+    assert_equal 'traderspost', events.last.context.broker_slug
   end
 
   def test_a_session_with_no_connections_has_no_accounts_and_still_streams_quotes
@@ -2277,18 +2367,21 @@ class StreamTest < Minitest::Test
   end
 
   APP_EVENT_FRAMES = [
-    { 'type' => 'signal', 'ts' => '2026-01-02T15:04:05.482Z', 'subscriptions' => ['s1'], 'stream' => 'signals', 'event' => 'created',
-      'event_id' => '01948a2e-7c31-7d5a-9b64-2f1e8c0a9d37', 'account_id' => '0b9f3c1e-2a54-4c6d-8f10-7a3e5d9c4b21',
-      'occurred_at' => '2026-01-02T15:04:05Z', 'data' => { 'id' => '3a9d', 'webhook_id' => '6f1c' } },
-    { 'type' => 'trade', 'ts' => '2026-01-02T15:04:05.482Z', 'subscriptions' => ['s1'], 'stream' => 'trades', 'event' => 'submitted',
-      'event_id' => '01948a2e-7c31-7d5a-9b64-2f1e8c0a9d38', 'account_id' => '0b9f3c1e-2a54-4c6d-8f10-7a3e5d9c4b21',
+    { 'type' => 'signal', 'ts' => '2026-01-02T15:04:05.482Z', 'subscriptions' => ['s1'], 'channel' => 'signals', 'event' => 'created',
+      'event_id' => '01948a2e-7c31-7d5a-9b64-2f1e8c0a9d37', 'context' => { 'account_id' => '0b9f3c1e-2a54-4c6d-8f10-7a3e5d9c4b21' },
+      'occurred_at' => '2026-01-02T15:04:05Z', 'data' => { 'signal' => { 'id' => '3a9d', 'webhook_id' => '6f1c' } } },
+    { 'type' => 'trade', 'ts' => '2026-01-02T15:04:05.482Z', 'subscriptions' => ['s1'], 'channel' => 'trades', 'event' => 'submitted',
+      'event_id' => '01948a2e-7c31-7d5a-9b64-2f1e8c0a9d38', 'context' => { 'account_id' => '0b9f3c1e-2a54-4c6d-8f10-7a3e5d9c4b21' },
       'occurred_at' => '2026-01-02T15:04:05Z',
-      'data' => { 'id' => '8c2f1f4e-6a1d-4b7a-9a43-0f6b9d2c7e15', 'subscription_id' => '5d1a7c93-0b8e-4a26-b7f4-6e3c9d02a148',
-                  'strategy_id' => '2e7b4a90-1c35-4f82-9d6a-b08c5e13f7a2', 'status' => 'submitted' } },
+      'data' => { 'trade' => { 'id' => '8c2f1f4e-6a1d-4b7a-9a43-0f6b9d2c7e15', 'subscription_id' => '5d1a7c93-0b8e-4a26-b7f4-6e3c9d02a148',
+                               'strategy_id' => '2e7b4a90-1c35-4f82-9d6a-b08c5e13f7a2', 'status' => 'submitted' } } },
+    { 'type' => 'analytics', 'ts' => '2026-01-02T15:04:05.482Z', 'subscriptions' => ['s1'], 'channel' => 'analytics', 'event' => 'updated',
+      'event_id' => '01948a2e-7c31-7d5a-9b64-2f1e8c0a9d40', 'context' => { 'account_id' => '0b9f3c1e-2a54-4c6d-8f10-7a3e5d9c4b21' },
+      'occurred_at' => '2026-01-02T15:04:05Z', 'data' => { 'analytics' => { 'id' => '0b9f3c1e-2a54-4c6d-8f10-7a3e5d9c4b21' } } },
     # a kind the gem has never heard of
-    { 'type' => 'strategy', 'ts' => '2026-01-02T15:04:05.482Z', 'subscriptions' => ['s1'], 'stream' => 'strategies', 'event' => 'paused',
-      'event_id' => '01948a2e-7c31-7d5a-9b64-2f1e8c0a9d39', 'account_id' => '0b9f3c1e-2a54-4c6d-8f10-7a3e5d9c4b21',
-      'occurred_at' => '2026-01-02T15:04:05Z', 'data' => { 'id' => '2e7b', 'later' => { 'kept' => true } } }
+    { 'type' => 'strategy', 'ts' => '2026-01-02T15:04:05.482Z', 'subscriptions' => ['s1'], 'channel' => 'strategies', 'event' => 'paused',
+      'event_id' => '01948a2e-7c31-7d5a-9b64-2f1e8c0a9d39', 'context' => { 'account_id' => '0b9f3c1e-2a54-4c6d-8f10-7a3e5d9c4b21' },
+      'occurred_at' => '2026-01-02T15:04:05Z', 'data' => { 'strategy' => { 'id' => '2e7b', 'later' => { 'kept' => true } } } }
   ].freeze
 
   def test_app_events_of_known_and_new_kinds_are_read_by_their_shape
@@ -2296,17 +2389,28 @@ class StreamTest < Minitest::Test
       event = Stream::Parser.parse(:events, JSON.generate(frame))
 
       assert_instance_of Stream::AppEvent, event
-      %w[type ts subscriptions stream event event_id account_id data].each { |field| assert_equal frame[field], event[field], field }
+      %w[type ts subscriptions channel event event_id data].each { |field| assert_equal frame[field], event[field], field }
       assert_equal Time.utc(2026, 1, 2, 15, 4, 5), event.occurred_at
+      assert_equal Stream::StreamContext.new(account_id: frame['context']['account_id']), event.context
       assert_equal frame, event.raw
+      { 'signal' => event.signal, 'trade' => event.trade, 'analytics' => event.analytics }.each do |type, about|
+        assert(frame['data'][type] == about&.to_h&.transform_keys(&:to_s), type)
+      end
     end
   end
 
   def test_a_frame_that_lacks_part_of_the_app_event_shape_stays_unknown
     frame = APP_EVENT_FRAMES.last
-    %w[event_id stream event account_id occurred_at data].each do |field|
+    %w[event_id channel event context data].each do |field|
       assert_instance_of Stream::Unknown, Stream::Parser.parse(:events, JSON.generate(frame.except(field))), field
     end
+    assert_instance_of Stream::Unknown, Stream::Parser.parse(:events, JSON.generate(frame.merge('context' => { 'source' => 'massive' })))
+  end
+
+  def test_an_app_event_without_a_time_is_still_one
+    event = Stream::Parser.parse(:events, JSON.generate(APP_EVENT_FRAMES.first.merge('occurred_at' => nil)))
+    assert_instance_of Stream::AppEvent, event
+    assert_nil event.occurred_at
   end
 
   def test_an_app_events_stream_connects_to_the_events_endpoint_and_yields_the_event
@@ -2318,7 +2422,7 @@ class StreamTest < Minitest::Test
     event = collect(stream) { |item| :done if item.is_a?(Stream::AppEvent) }.last
 
     assert_equal :events, event.endpoint
-    assert_equal 'submitted', event.data['status']
+    assert_equal 'submitted', event.trade.status
     assert_equal '/stream/events', @gateway.entries(:path).first.value
     assert_equal 'ok-1', @gateway.entries(:handshake).first.ticket
     assert_equal({ 'op' => 'subscribe', 'id' => 'e1', 'channels' => %w[signals trades] }, @gateway.received('subscribe').first.value)
